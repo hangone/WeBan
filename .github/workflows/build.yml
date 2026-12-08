@@ -6,9 +6,6 @@ on:
       - "v*"
   workflow_dispatch:
 
-env:
-  PYTHONIOENCODING: utf-8
-
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
@@ -19,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       app_version: ${{ steps.resolve.outputs.app_version }}
+      prerelease: ${{ github.ref == 'refs/tags/v4.0.0' || (startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-')) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,20 +26,19 @@ jobs:
         id: resolve
         shell: bash
         run: |
-          py_ver=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          source_ver=$(awk -F '"' '/^const Current = / { print $2; exit }' internal/version/version.go)
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            # tag 触发：tag 号必须与 pyproject.toml 的 version 一致
+            # tag 版本必须与 Go 源码一致
             tag_ver="${GITHUB_REF#refs/tags/v}"
-            if [[ "$tag_ver" != "$py_ver" ]]; then
-              echo "::error::版本不一致：tag ${tag_ver} 与 pyproject.toml ${py_ver} 不符，请对齐后再打 tag" >&2
+            if [[ "$tag_ver" != "$source_ver" ]]; then
+              echo "::error::版本不一致：tag ${tag_ver} 与 Go 源码 ${source_ver} 不符，请对齐后再打 tag" >&2
               exit 1
             fi
-            # tag 命中 HEAD 为 3.8.6，tag 后又有提交为 3.8.6-gabcdef
-            app_version=$(git describe --tags --always | sed 's/^v//' | sed 's/-[0-9]*-g/-/')
+            app_version="$tag_ver"
           else
-            # 非 tag 触发：用 pyproject.toml 里的静态版本
-            app_version="$py_ver"
+            # 手动构建使用 Go 源码版本
+            app_version="$source_ver"
           fi
 
           echo "app_version=${app_version}" >> "$GITHUB_OUTPUT"
@@ -52,9 +49,7 @@ jobs:
     needs: version
     runs-on: ${{ matrix.os }}
     env:
-      # uv 默认优先使用 runner 自带的系统解释器，那样 managed Python 目录为空，
-      # cache-python 保存时找不到可缓存内容。统一走 managed 解释器。
-      UV_PYTHON_PREFERENCE: only-managed
+      CGO_ENABLED: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -63,33 +58,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Inject version
-        shell: bash
-        env:
-          APP_VERSION: ${{ needs.version.outputs.app_version }}
-        run: |
-          python3 - "$APP_VERSION" <<'PY'
-          import re, sys
-          ver = sys.argv[1]
-          p = "pyproject.toml"
-          s = open(p, encoding="utf-8").read()
-          s2, n = re.subn(r'^version = ".*?"', f'version = "{ver}"', s, count=1, flags=re.M)
-          if n != 1:
-              raise SystemExit(f"未在 {p} 中找到 version 字段")
-          open(p, "w", encoding="utf-8").write(s2)
-          print(f"已注入版本 {ver}")
-          PY
-
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      - uses: actions/setup-go@v6
         with:
-          python-version: "3.14"
-          cache-python: true
-          enable-cache: true
-
-      - run: uv sync
+          go-version-file: go.mod
 
       - name: Build executable
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.app_version }}
         run: |
           os_name=$(echo "${{ runner.os }}" | tr '[:upper:]' '[:lower:]')
           arch=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
@@ -97,20 +73,10 @@ jobs:
           [[ "$os_name" == "windows" ]] && ext=".exe"
           name="WeBan-${os_name}-${arch}${ext}"
 
-          sep=$(python -c "import os; print(os.pathsep)")
-          uv run pyinstaller --noconfirm --onefile \
-            --name "$name" \
-            --add-data "weban/data/captcha_model.onnx${sep}weban/data" \
-            --add-data "answer/answer.json${sep}answer" \
-            --add-data "config.example.toml${sep}." \
-            --add-data "pyproject.toml${sep}." \
-            --hidden-import nodriver \
-            --hidden-import loguru \
-            --hidden-import numpy \
-            --hidden-import cv2 \
-            --collect-submodules nodriver \
-            --paths . \
-            weban/__main__.py
+          mkdir -p dist
+          go build -mod=readonly -trimpath \
+            -ldflags="-s -w -X github.com/hangone/WeBan/internal/version.BuildVersion=${APP_VERSION}" \
+            -o "dist/$name" .
 
           echo "name=$name" >> "$GITHUB_ENV"
 
@@ -127,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [with-browser, without-browser]
+        variant: [client, server, all]
         platform: [linux/amd64, linux/arm64]
         include:
           - platform: linux/amd64
@@ -170,25 +136,31 @@ jobs:
 
   docker-merge:
     name: Docker merge ${{ matrix.variant }}
-    needs: docker
+    needs: [version, docker]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - variant: without-browser
+          - variant: client
             tags: |
-              type=semver,pattern={{version}}-without-browser
-              type=semver,pattern={{major}}.{{minor}}-without-browser
-              type=semver,pattern={{major}}-without-browser
-              type=raw,value=without-browser
-          - variant: with-browser
+              type=semver,pattern={{version}}-client
+              type=semver,pattern={{major}}.{{minor}}-client,enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=semver,pattern={{major}}-client,enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=raw,value=client,enable=${{ needs.version.outputs.prerelease != 'true' }}
+          - variant: server
+            tags: |
+              type=semver,pattern={{version}}-server
+              type=semver,pattern={{major}}.{{minor}}-server,enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=semver,pattern={{major}}-server,enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=raw,value=server,enable=${{ needs.version.outputs.prerelease != 'true' }}
+          - variant: all
             tags: |
               type=semver,pattern={{version}}
-              type=semver,pattern={{major}}.{{minor}}
-              type=semver,pattern={{major}}
-              type=raw,value=latest
-              type=raw,value=with-browser
+              type=semver,pattern={{major}}.{{minor}},enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=semver,pattern={{major}},enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=raw,value=latest,enable=${{ needs.version.outputs.prerelease != 'true' }}
+              type=raw,value=all,enable=${{ needs.version.outputs.prerelease != 'true' }}
     steps:
       - uses: docker/login-action@v4
         with:
@@ -231,11 +203,43 @@ jobs:
     name: Release
     permissions:
       contents: write
-    needs: [build, docker, docker-merge]
+    needs: [version, build, docker, docker-merge]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Write release notes
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/weban
+        run: |
+          set -eu
+          ver="${GITHUB_REF#refs/tags/v}"
+          for tag in "$ver" "$ver-server" "$ver-client"; do
+            docker buildx imagetools inspect "$IMAGE:$tag" > "inspect-$tag.txt"
+            grep -q 'linux/amd64' "inspect-$tag.txt"
+            grep -q 'linux/arm64' "inspect-$tag.txt"
+          done
+          cat > release.md <<EOF
+          客户端、服务端和验证码识别使用 Go，程序内置配置模板、题库和识别权重。
+
+          \`${ver}\`、\`${ver}-server\`、\`${ver}-client\` 都包含 linux/amd64 和 linux/arm64。前两者内置 Obscura，\`${ver}-client\` 没有浏览器。
+
+          \`\`\`
+          docker pull ${IMAGE}:${ver}
+          docker pull ${IMAGE}:${ver}-server
+          docker pull ${IMAGE}:${ver}-client
+          \`\`\`
+
+          附件是 Windows、macOS、Linux 的客户端程序。
+          EOF
 
       - uses: actions/download-artifact@v8
         with:
@@ -245,4 +249,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
+          body_path: release.md
           files: artifacts/*

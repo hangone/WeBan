@@ -12,7 +12,7 @@
 
 - **课程学习**：自动遍历项目 → 分类 → 课程，模拟翻页、答题、等待学习时长后完课；按项目交替完成课程与考试
 - **自动考试**：基于题库自动答题，支持单选/多选，未匹配题目可随机作答或手动输入
-- **验证码识别**：登录验证码自动识别；课程点选验证码自动识别（OpenCV，2 轮 × 3 次），失败才转手动
+- **验证码识别**：登录验证码使用内置模型，课程点选验证码使用 Go 图像匹配，识别失败会记录并跳过当前课程
 - **多账号并发**：支持配置多个账号，可多线程同时执行
 - **题库同步**：考试前后自动从服务器同步题库，支持多用户共享
 - **断点续考**：追求满分模式下，一次未满分可再次考试
@@ -22,7 +22,7 @@
 
 ## 使用
 
-> **零基础三步上手**：① 下载二进制文件 → ② 双击/命令行运行 → ③ 输入学校、学号、密码。不需要安装 Python，不需要写代码。
+> **零基础三步上手**：① 下载二进制文件 → ② 双击/命令行运行 → ③ 输入学校、学号、密码。
 
 ### ⭐ 快速开始（推荐：下载即用）
 
@@ -102,6 +102,8 @@ WB_TENANT_NAME="你的学校全称" WB_USERNAME=你的学号 WB_PASSWORD=你的�
 | `browser_path`           | `--browser-path PATH`        | `WB_BROWSER_PATH`           | 浏览器可执行文件路径                                                               |
 | `cdp_host`               | `--cdp-host HOST`            | `WB_CDP_HOST`               | CDP 浏览器地址                                                                     |
 | `cdp_port`               | `--cdp-port PORT`            | `WB_CDP_PORT`               | CDP 浏览器端口                                                                     |
+| `captcha_url`            | `--captcha-url URL`          | `WB_CAPTCHA_URL`            | 验证码服务地址，默认 `http://127.0.0.1:8765`；本地地址自动启动或复用服务           |
+| `captcha_token`          | `--captcha-token TOKEN`      | `WB_CAPTCHA_TOKEN`          | 验证码服务令牌，与账号登录 `token` 分开配置                                         |
 | `jupiter_fallback`       | `--jupiter-fallback`         | `WB_JUPITER_FALLBACK`       | 对未加载 apicenext.js 的课程是否补发 jupiter 翻页轨迹                              |
 | `max_workers`            | `--max-workers N`            | `WB_MAX_WORKERS`            | 多账号最大并发数                                                                   |
 | `debug`                  | `--debug`                    | `WB_DEBUG`                  | 启用调试日志                                                                       |
@@ -134,7 +136,7 @@ WB_STUDY_TIME="20,5" WB_VIDEO_SPEED=0 ./WeBan-macos-arm64
 
 不需要代码基础的用户跳过本节，直接下载二进制即可。开发者或想改代码时用：
 
-1. 安装 [uv](https://github.com/astral-sh/uv) 和 Git。项目需要 Python 3.14，uv 会按 `.python-version` 自动装好。
+1. 安装 [Go](https://go.dev/dl/) 1.24 或更新版本，以及 Git。
 
 2. 克隆仓库并进入目录
 
@@ -146,25 +148,26 @@ cd WeBan
 3. 安装依赖
 
 ```bash
-uv sync
+go mod download
 ```
 
 4. 运行
 
 ```bash
-uv run weban
+go run .
 ```
 
-`uv run weban --help` 可查看全部参数。
+`go run . --help` 可查看全部参数，`go run . server` 启动辅助服务。程序内置配置模板、题库和登录验证码模型；外置配置、题库优先使用。
 
 ### Docker
 
-提供两种镜像变体（多架构 amd64/arm64，发布时随版本推送）：
+多架构 amd64/arm64。默认 `latest` 是 `all`：同一个容器里运行客户端和本地辅助服务，客户端默认访问 `http://127.0.0.1:8765`。
 
-| 镜像       | Tag                                            | 说明                           |
-| ---------- | ---------------------------------------------- | ------------------------------ |
-| 内置浏览器 | `latest` / `with-browser` / `<版本号>`         | 内置 headless Chrome，开箱即用 |
-| 轻量镜像   | `without-browser` / `<版本号>-without-browser` | 通过 CDP 连接宿主机浏览器      |
+| 镜像 | Tag | 说明 |
+| --- | --- | --- |
+| 客户端 | `client` / `<版本号>-client` | 只有客户端，不带浏览器。用 `WB_CAPTCHA_URL` 或 `--captcha-url` 指向验证码服务 |
+| 验证码服务 | `server` / `<版本号>-server` | 构建时下载的 Obscura 最新发行版 + `WeBan server`。默认监听 `0.0.0.0:8765`，对外必须带 `WB_TOKEN` 或 `--token` |
+| 两者 | `latest` / `all` / `<版本号>` | 客户端在进程内启动本地辅助服务，并复用容器里的 Obscura 浏览器 |
 
 容器默认无交互运行（`ENVIRONMENT=docker` 自动判定），数据全部持久化在 `/app/data`：
 
@@ -172,82 +175,64 @@ uv run weban
 mkdir -p data
 docker run --rm \
   -v "$PWD/data":/app/data \
-  --cpus 1 \
   hangyi/weban:latest
 ```
 
-- 建议 `--cpus 1`（详见下方"CPU 配额与验证码"）；首次运行会在 `./data/` 生成 `config.toml` 模板，填写账号后重新运行即可
+- 首次运行会在 `./data/` 生成 `config.toml` 模板，填写账号后重新运行即可
 - 日志在 `./data/logs/<账号>/`，题库在 `./data/answer/`，全部挂载持久化
-- 无交互：不弹编辑器、确认用默认值、验证码自动识别失败不等待手动输入（跳过该课）、末尾不等待回车
-- 需要交互（如手动输验证码）时用 `docker run -it`（容器检测到 TTY 自动进入交互模式）
+- 无交互：不弹编辑器、确认用默认值、验证码自动识别失败跳过当前课程、末尾不等待回车
+- `docker run -it` 仍为无交互；要输入账号或考试答案，还需用 `-e ENVIRONMENT=local` 覆盖容器标记
 
 所有配置项均可覆盖（命令行参数 > 环境变量 > 配置文件，名称一一对应，见上方参数表）。示例：
 
 ```bash
 # 环境变量（单账号免配置文件）
-docker run --rm -v "$PWD/data":/app/data --cpus 1 \
+docker run --rm -v "$PWD/data":/app/data \
   -e WB_TENANT_NAME="你的学校全称" -e WB_USERNAME=你的学号 -e WB_PASSWORD=你的密码 \
   -e WB_STUDY_TIME="20,5" -e WB_VIDEO_SPEED=0 \
   hangyi/weban:latest
 
-# 命令行参数（经 entrypoint 透传）
-docker run --rm -v "$PWD/data":/app/data --cpus 1 \
+# 命令行参数直接传给客户端
+docker run --rm -v "$PWD/data":/app/data \
   hangyi/weban:latest --tenant-name "你的学校全称" --username 你的学号 \
   --study-time "20,5" --video-speed 0
 ```
 
-#### CPU 配额与验证码
+`server` 和 `all` 在容器里启动 Obscura，CDP 只监听 `127.0.0.1:9222`。客户端镜像没有浏览器。容器里的 DNS 会把站点解析到私网地址，镜像设置了 `OBSCURA_ALLOW_PRIVATE_NETWORK=1`，否则 Obscura 拒绝打开页面。
 
-- **docker 下多核正常**：实测（docker 29.x，2 核 1.9GB）`--cpus 1` / `--cpus 2` × 单进程/多进程全部跑通，真实课程点选验证码在 `--cpus 2` 下完整通过（识别 → 点击 → 提交 → 腾讯 SDK 回调成功），无挂起
-- 建议 `--cpus 1`：镜像默认单进程 + 单线程识别（`WB_SINGLE_PROCESS` / `WB_CV_THREADS`），1 核即可跑通全部验证码；多核配额没有性能收益（Chrome 单进程受单核限制），1.9GB 小内存机器用 2 核反而容易内存吃紧
-- **podman 已知特例**：podman（如 `podman run --cpus 2`）下 headless-shell 点选验证码**提交后可能挂起**（CDP evaluate 无响应 60s+，1 核正常）——这是 podman 的 CPU 配额调度问题，非程序缺陷；podman 部署请用 `--cpus 1`
-
-#### 轻量镜像（CDP 连接宿主机浏览器）
-
-容器会自动检测 Docker 环境并尝试连接宿主机的 Chrome，无需手动配置 CDP。
-
-**第一步：在宿主机启动 Chrome 远程调试**
-
-打开 Chrome，地址栏输入 `chrome://inspect/#remote-debugging`，勾选 **Allow remote debugging for this browser instance**。
-
-或者直接命令行启动带远程调试的 Chrome：
+单独跑客户端时，验证码服务要另外准备。地址用 `WB_CAPTCHA_URL`：
 
 ```bash
-# macOS
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222
-
-# Linux
-google-chrome --remote-debugging-port=9222
-
-# Windows
-"C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222
+docker run --rm -v "$PWD/data":/app/data \
+  -e WB_CAPTCHA_URL=http://host.docker.internal:8765 \
+  -e WB_CAPTCHA_TOKEN=你的令牌 \
+  hangyi/weban:client
 ```
 
-> 参考：[Chrome DevTools: Debug your browser session](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session)
-
-**第二步：运行容器**
+验证码服务监听容器的 `0.0.0.0:8765`，发布端口时要带令牌：
 
 ```bash
-mkdir -p data
-docker run --rm \
-  -v "$PWD/data":/app/data \
-  hangyi/weban:without-browser
+docker run --rm -p 8765:8765 \
+  -e WB_TOKEN=你的令牌 \
+  hangyi/weban:server
 ```
-
-如需自定义 CDP 地址，可用 `--cdp-host` / `--cdp-port` 参数或配置文件 `cdp_host` / `cdp_port`。
 
 ### 浏览器检测
 
-程序按以下优先级自动检测可用的浏览器，无需手动配置：
+客户端默认自动启动本地辅助服务，或复用已通过身份与令牌校验的本地服务。设置 `captcha_url`（或 `--captcha-url` / `WB_CAPTCHA_URL`）可改用远程服务；浏览器在服务端运行。
 
-1. **用户指定**：配置文件 `browser_path`（或 `--browser-path` / `WB_BROWSER_PATH`）
-2. **CDP 远程调试**：配置文件 `cdp_host` + `cdp_port`（或 CLI/env），或 Docker 环境下自动尝试 `host.docker.internal:9222`
-3. **Playwright 浏览器**：自动查找 `~/.cache/ms-playwright` 下的 Chromium
-4. **系统浏览器**：自动查找已安装的 Chrome / Chromium / Edge
+本地服务按以下优先级选择浏览器：
+
+1. **指定 CDP**：`cdp_host` + `cdp_port`（或 CLI/env）连接已启动的浏览器
+2. **本机 CDP**：复用 `127.0.0.1:9222` 上的浏览器；Docker 的 `server` / `all` 在这里运行 Obscura
+3. **指定程序**：`browser_path`（或 `--browser-path` / `WB_BROWSER_PATH`）
+4. **自动检测**：先查找 Playwright 缓存中的 Chromium，再查找系统安装的 Chrome / Chromium / Edge
+
+验证码服务使用无头浏览器，识别失败返回错误，由客户端记录并跳过当前课程。
 
 ## 油猴脚本（浏览器版）
 
-[`weban.user.js`](weban.user.js) 在浏览器里完成整套流程，**不需要 Python 环境**：自动学完未完成课程、自动处理交互题、自动答题、自动交卷。
+[`weban.user.js`](weban.user.js) 在浏览器里完成整套流程：自动学完未完成课程、自动处理交互题、自动答题、自动交卷。
 
 **安装**：Tampermonkey → 新建脚本 → 粘贴 `weban.user.js` → 先在官网登录 → 打开 <https://weiban.mycourse.cn/> → 面板点「开始」。
 
@@ -259,7 +244,7 @@ docker run --rm \
 | 点击有声音 | **默认静音**：覆盖 audio/video 并拦截 `HTMLMediaElement.play()`，动态插入的媒体也处理 |
 | 手动点翻页 | 自动翻到底，再触达完课按钮 |
 | 交互题要手点 | 逐选项「点一个 → 提交 → 等复位 → 下一个」，走完页面才放行 |
-| 考试手答 | 从 `server.py` 查题库，按答案文本匹配选项 |
+| 考试手答 | 从辅助服务查题库，按答案文本匹配选项 |
 
 ### 控制面板
 
@@ -300,14 +285,14 @@ docker run --rm \
 - 页面报错会 `alert`（如重复完课提示"发送完成失败"），脚本已拦截并转为日志，不会卡死
 - 已完成课程重复学习时，服务端会拒绝完课，脚本会提示但不算成功
 
-## 辅助服务 weban.server
+## 辅助服务
 
-[`weban/server.py`](weban/server.py) 提供**题库查询**和**验证码识别**，脚本不配也能跑，题库外的题随机、验证码要手点。
+Go 辅助服务提供**题库查询**和**验证码识别**，脚本不配也能跑，题库外的题随机、验证码要手点。
 
 ```bash
-uv run python -m weban.server                          # 127.0.0.1:8765，无鉴权
-WB_TOKEN=随机串 uv run python -m weban.server            # 开鉴权
-uv run python -m weban.server --host 0.0.0.0 --token 随机串   # 对外，必须带 token
+go run . server                                    # 127.0.0.1:8765，无鉴权
+WB_TOKEN=随机串 go run . server                      # 开鉴权
+go run . server --host 0.0.0.0 --token 随机串           # 对外，必须带 token
 ```
 
 | 接口 | 作用 |
@@ -318,7 +303,7 @@ uv run python -m weban.server --host 0.0.0.0 --token 随机串   # 对外，必�
 | `POST /captcha/text` | 登录验证码 → 4 位字符 |
 | `GET /answer/stats` / `GET /health` | 题库统计 / 健康检查 |
 
-题库来自 `answer/answer.json`（3700+ 题），文件改动后自动重载。题目文本会做规范化（去空格标点、全角转半角、小写），所以「带空格或标点不同」的同一道题也能命中。
+题库优先使用数据目录中的 `answer.json`、`answer/answer.json`，再使用程序目录的 `answer/answer.json`，都没有时使用内置题库。题目文本会做规范化（去空格标点、全角转半角、小写），所以「带空格或标点不同」的同一道题也能命中。
 
 在脚本面板「辅助服务地址」里填 `http://127.0.0.1:8765` 即可。
 
@@ -347,7 +332,7 @@ Chrome 自动更新后首次启动需要额外加载与签名校验，健康检�
 - ### 学习
 
 1. 学习时长太低不会计入进度
-2. 课程点选验证码会自动识别（无头浏览器 + OpenCV，最多 2 轮 × 3 次，可用 WB_CAPTCHA_ROUNDS/WB_CAPTCHA_ATTEMPTS 调整），失败后在交互模式会打开浏览器手动操作，无交互模式（Docker 等）会跳过该课程并告警
+2. 课程点选验证码由辅助服务自动识别（无头浏览器 + Go 图像匹配），失败会跳过当前课程并告警
 3. 账号锁定后，请等待1小时再按原方式登录
 4. 有新手引导时，先在官网完成
 5. 单课完课失败会跳过本门并继续后续课程，不自动重发完课请求。未完成课程下次运行会重新学习。账号锁定或登录失效仍停止当前账号，是否完成以平台进度为准。

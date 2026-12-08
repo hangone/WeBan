@@ -70,18 +70,17 @@ exam_submit_match_rate = 90
 # 实际并发数 = min(账号数, max_workers)
 max_workers = 5
 
-# 浏览器可执行文件路径
-# 留空则自动检测系统中已安装的 Chrome / Chromium / Edge
+# 本地验证码服务使用的浏览器可执行文件路径
+# 留空时优先复用 CDP 浏览器，再检测 Playwright 缓存与系统 Chrome / Chromium / Edge
 # macOS 示例: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 # Windows 示例: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
 # Linux 示例: "/usr/bin/google-chrome-stable"
 browser_path = ""
 
-# CDP 远程调试（连接已有浏览器实例，适用于 Docker 等无法直接启动浏览器的场景）
+# CDP 远程调试：让本地验证码服务连接已有浏览器实例
 # 在宿主机启动 Chrome 时加上: chrome --remote-debugging-port=9222
-# 然后填写以下两项，nodriver 将通过 CDP 连接该浏览器，不再启动本地浏览器
-# 注意: cdp_host 和 cdp_port 需同时设置才生效
-# Docker 环境会自动检测，无需手动配置
+# cdp_host 和 cdp_port 需同时设置才生效
+# 未指定时会先尝试本机 127.0.0.1:9222；Docker server/all 在此运行 Obscura
 cdp_host = ""
 cdp_port = 0
 
@@ -93,7 +92,8 @@ debug = false
 #   1. 命令行参数（--config / --data-dir / --non-interactive / --study-mode /
 #      --exam-mode / --random-answer / --study-time / --video-speed /
 #      --exam-question-time / --exam-submit-match-rate / --browser-path /
-#      --cdp-host / --cdp-port / --jupiter-fallback / --max-workers / --debug /
+#      --cdp-host / --cdp-port / --captcha-url / --captcha-token /
+#      --jupiter-fallback / --max-workers / --debug /
 #      --tenant-name / --username / --password / --user-id / --token /
 #      --ai-enable / --ai-base-url / --ai-api-key / --ai-model / --ai-timeout /
 #      --ai-max-retries）
@@ -101,6 +101,7 @@ debug = false
 #      WB_RANDOM_ANSWER / WB_STUDY_TIME / WB_VIDEO_SPEED /
 #      WB_EXAM_QUESTION_TIME / WB_EXAM_SUBMIT_MATCH_RATE / WB_BROWSER_PATH /
 #      WB_CDP_HOST / WB_CDP_PORT / WB_JUPITER_FALLBACK / WB_MAX_WORKERS /
+#      WB_CAPTCHA_URL / WB_CAPTCHA_TOKEN /
 #      WB_DEBUG / WB_TENANT_NAME / WB_USERNAME / WB_PASSWORD / WB_USER_ID /
 #      WB_TOKEN / WB_AI_ENABLE / WB_AI_BASE_URL / WB_AI_API_KEY / WB_AI_MODEL /
 #      WB_AI_TIMEOUT / WB_AI_MAX_RETRIES / WB_CONFIG / WB_DATA_DIR）
@@ -123,8 +124,14 @@ debug = false
 #   docker run -v ./data:/app/data hangyi/weban
 #   - 镜像默认已设 WB_DATA_DIR=/app/data 与 ENVIRONMENT=docker，
 #     数据目录挂载 ./data:/app/data 后 config.toml/logs/answer 都会持久化
-#   - 首次运行会在数据目录生成 config.example.toml 模板，填写账号后重跑
+#   - 首次运行会在数据目录生成 config.toml 模板，填写账号后重跑
 #
+# 验证码服务负责登录图、课程点选与考试无感验证。
+# 本地回环地址会自动启动或复用服务，默认 http://127.0.0.1:8765。
+# 改用远程服务时，浏览器在远端运行；captcha_token 填该服务的令牌。
+# captcha_url = "http://127.0.0.1:8765"
+# captcha_token = ""
+
 # AI 答题设置
 [ai]
 # 是否启用 AI 搜题功能（当题库无匹配时，优先采用 AI 搜题解答，AI 答题失败将回退到随机答题的配置）

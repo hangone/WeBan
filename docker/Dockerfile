@@ -1,73 +1,93 @@
-# WeBan Docker 镜像
-# 目标:
-#   with-browser   — 内置浏览器，开箱即用
-#   without-browser — 通过 CDP 连接宿主机浏览器
+# WeBan 镜像
+#   client — 客户端，不带浏览器
+#   server — 验证码服务 + Obscura
+#   all    — 两者放在同一容器，客户端调用本容器里的服务。默认目标，发布为 latest
 
-# ── Builder: PyInstaller 打包 ──────────────────────────────
-FROM python:3.14-slim AS builder
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-RUN apt-get update && apt-get install -y --no-install-recommends binutils \
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go ./
+COPY internal/ internal/
+COPY config.example.toml ./
+COPY answer/answer.json answer/answer.json
+
+ARG TARGETOS TARGETARCH
+ARG APP_VERSION
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -mod=readonly -trimpath \
+      -ldflags="-X github.com/hangone/WeBan/internal/version.BuildVersion=${APP_VERSION}" \
+      -o /out/WeBan .
+
+
+FROM debian:stable-slim AS certs
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /build
+FROM scratch AS client
 
-ARG APP_VERSION
-COPY pyproject.toml uv.lock README.md ./
-RUN if [ -n "$APP_VERSION" ]; then \
-      python -c "import re,sys; \
-p='pyproject.toml'; s=open(p,encoding='utf-8').read(); \
-s2,n=re.subn(r'^version = \".*?\"', f'version = \"{sys.argv[1]}\"', s, count=1, flags=re.M); \
-assert n==1, 'version field not found'; open(p,'w',encoding='utf-8').write(s2)" "$APP_VERSION"; \
-    fi
-
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --no-dev --no-install-project
-
-COPY weban/ weban/
-COPY config.example.toml ./
-COPY answer/ answer/
-
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv run pyinstaller --noconfirm --onefile \
-    --name WeBan \
-    --add-data "weban/data/captcha_model.onnx:weban/data" \
-    --add-data "answer/answer.json:answer" \
-    --add-data "config.example.toml:." \
-    --add-data "pyproject.toml:." \
-    --hidden-import nodriver \
-    --hidden-import loguru \
-    --hidden-import numpy \
-    --hidden-import cv2 \
-    --collect-submodules nodriver \
-    --paths . \
-    weban/__main__.py \
-    && strip dist/WeBan
-
-# ── without-browser: 纯二进制，CDP 连接宿主机浏览器 ────────
-FROM debian:stable-slim AS without-browser
-
-COPY --from=builder /build/dist/WeBan /app/WeBan
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/ /app/
 WORKDIR /app
-
-# 数据目录（config.toml/logs/answer 均在此，可挂载持久化）与容器环境标识
 ENV WB_DATA_DIR=/app/data \
-    ENVIRONMENT=docker
+    ENVIRONMENT=docker \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME ["/app/data"]
-
 ENTRYPOINT ["/app/WeBan"]
 
-# ── with-browser: 内置 Chrome headless shell（CDP 模式）────
-FROM chromedp/headless-shell:stable AS with-browser
+FROM debian:stable-slim AS obscura
 
-COPY --from=builder /build/dist/WeBan /app/WeBan
-COPY docker/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+ADD https://api.github.com/repos/h4ckf0r0day/obscura/releases/latest /tmp/obscura-release.json
+RUN set -eu \
+    && case "$TARGETARCH" in \
+         amd64) arch=x86_64 ;; \
+         arm64) arch=aarch64 ;; \
+         *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
+       esac \
+    && url=$(grep -o "https://[^\"]*/obscura-${arch}-linux.tar.gz" /tmp/obscura-release.json | head -1) \
+    && test -n "$url" \
+    && echo "obscura $url" \
+    && curl -fsSL -o /tmp/obscura.tar.gz "$url" \
+    && mkdir -p /opt/obscura-dist \
+    && tar -xzf /tmp/obscura.tar.gz -C /opt/obscura-dist \
+    && bin=$(find /opt/obscura-dist -type f -name obscura) \
+    && cp "$bin" /opt/obscura \
+    && chmod 755 /opt/obscura \
+    && rm -rf /tmp/obscura.tar.gz /opt/obscura-dist /tmp/obscura-release.json
+COPY docker/obscura-root.sh /obscura-root.sh
+RUN sh /obscura-root.sh
+COPY --from=builder /out/ /outroot/app/
+RUN chmod 755 /outroot/app/WeBan
+
+FROM scratch AS server
+
+COPY --from=obscura /outroot/ /
 WORKDIR /app
-
 ENV WB_DATA_DIR=/app/data \
-    ENVIRONMENT=docker
+    ENVIRONMENT=docker \
+    WB_IMAGE_MODE=server \
+    WB_HOST=0.0.0.0 \
+    WB_OBSCURA_BIN=/obscura \
+    OBSCURA_ALLOW_PRIVATE_NETWORK=1 \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME ["/app/data"]
+EXPOSE 8765
+ENTRYPOINT ["/app/WeBan"]
 
-ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["/app/WeBan"]
+FROM scratch AS all
+
+COPY --from=obscura /outroot/ /
+WORKDIR /app
+ENV WB_DATA_DIR=/app/data \
+    ENVIRONMENT=docker \
+    WB_IMAGE_MODE=all \
+    WB_OBSCURA_BIN=/obscura \
+    OBSCURA_ALLOW_PRIVATE_NETWORK=1 \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+VOLUME ["/app/data"]
+ENTRYPOINT ["/app/WeBan"]

@@ -11,15 +11,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
+  go:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      - uses: actions/setup-go@v6
         with:
-          enable-cache: true
+          go-version-file: go.mod
 
-      - run: uv sync --dev --no-install-project
+      - name: Prepare workspace temporary directory
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build/ci/tmp"
+          echo "TMPDIR=$GITHUB_WORKSPACE/build/ci/tmp" >> "$GITHUB_ENV"
 
-      - run: uv run --no-sync ruff check .
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l main.go internal)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - run: go vet . ./internal/app ./internal/api ./internal/captcha ./internal/client ./internal/course ./internal/server ./internal/paths ./internal/version
+
+      - run: go test -count=1 -timeout=30s . ./internal/app ./internal/api ./internal/captcha ./internal/client ./internal/course ./internal/server ./internal/paths ./internal/version

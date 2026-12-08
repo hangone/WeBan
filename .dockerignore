@@ -1,9 +1,5 @@
-__pycache__
-*.pyc
 .git
 .gitignore
-.venv
-.ruff_cache
 .DS_Store
 logs
 config.toml
