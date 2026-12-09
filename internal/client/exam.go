@@ -193,19 +193,6 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 	c.log.Infof("考试信息：用户：%s，ID：%s，题目数：%s，试卷总分：%s，限时 %s 分钟",
 		valueString(prepare["realName"]), valueString(prepare["userIDLabel"]), valueString(prepare["questionNum"]),
 		valueString(prepare["paperScore"]), valueString(prepare["answerTime"]))
-	randstr, ticket, err := c.remote.Exam(jsonx.String(c.api.User["userId"]), jsonx.String(c.api.User["token"]), c.tenantCode)
-	if err != nil {
-		return err
-	}
-	checked, err := c.api.ExamCheck(userExamPlanID, randstr, ticket)
-	if err != nil {
-		return err
-	}
-	if !jsonx.CodeOK(checked, true) {
-		c.log.Errorf("考试验证码校验失败：%s", dump(checked))
-		return nil
-	}
-	c.log.Success("考试验证码校验通过")
 
 	planStart := time.Now()
 	paperRes, err := c.api.ExamStartPaper(userExamPlanID)

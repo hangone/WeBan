@@ -401,14 +401,6 @@ func (a *API) ExamPreparePaper(userExamPlanID string) (map[string]any, error) {
 	return a.postPharos("/pharos/exam/preparePaper.do", []kv{{"userExamPlanId", userExamPlanID}}, 10, 3)
 }
 
-func (a *API) ExamCheck(userExamPlanID, randstr, ticket string) (map[string]any, error) {
-	return a.postPharos("/pharos/exam/check.do", []kv{
-		{"userExamPlanId", userExamPlanID},
-		{"randstr", randstr},
-		{"ticket", ticket},
-	}, 10, 3)
-}
-
 func (a *API) CourseCheck(userCourseID, userProjectID, courseID, randstr, ticket string) (map[string]any, error) {
 	data := []kv{
 		{"userId", userField(a.User, "userId")},

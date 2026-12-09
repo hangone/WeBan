@@ -52,14 +52,6 @@ func (r *remoteCaptcha) Text(image []byte) (string, error) {
 	return strings.TrimSpace(out.Code), nil
 }
 
-func (r *remoteCaptcha) Exam(userID, token, tenant string) (string, string, error) {
-	return r.ticket("/captcha/exam", map[string]string{
-		"userId":     userID,
-		"token":      token,
-		"tenantCode": tenant,
-	}, 3*time.Minute)
-}
-
 func (r *remoteCaptcha) Course(userID, token, tenant string) (string, string, error) {
 	return r.ticket("/captcha/course", map[string]string{
 		"userId":     userID,
