@@ -314,7 +314,10 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", buf[0:4], buf[4:6], buf[6:8], buf[8:10], buf[10:])
 }
 
-func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, nonstr map[int]string, total int, uniqueNo string, finish int, stepDelay float64, finishStep *int, start int) (string, error) {
+// apinextInterval 是相邻 apinext 请求的发送间隔，按每秒一次上报。
+const apinextInterval = time.Second
+
+func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, nonstr map[int]string, total int, uniqueNo string, finish int, finishStep *int, start int) (string, error) {
 	if uniqueNo == "" {
 		uniqueNo = newUUID()
 	}
@@ -339,10 +342,8 @@ func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, non
 	if finish == 2 {
 		c.log.Infof("apinext 发送中间步骤，共 %d 步", total)
 		for step := start; step <= total; step++ {
-			if stepDelay != 0 {
-				if err := sleepSec(stepDelay); err != nil {
-					return "", err
-				}
+			if err := sleepSec(apinextInterval.Seconds()); err != nil {
+				return "", err
 			}
 			if err := send(step, 2, fmt.Sprintf("%d/%d", step, total)); err != nil {
 				return "", err
@@ -357,10 +358,8 @@ func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, non
 	if step <= total {
 		return uniqueNo, nil
 	}
-	if stepDelay != 0 {
-		if err := sleepSec(stepDelay); err != nil {
-			return "", err
-		}
+	if err := sleepSec(apinextInterval.Seconds()); err != nil {
+		return "", err
 	}
 	if err := send(step, 1, fmt.Sprintf("完成标记 step=%d", step)); err != nil {
 		return "", err

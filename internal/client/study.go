@@ -516,7 +516,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 		if finish == 1 {
 			fs = finishStep
 		}
-		_, err := c.handleApinext(valueString(courseItem["userCourseId"]), valueString(courseItem["resourceId"]), valueString(task["userProjectId"]), nonstr, total, apinextNo, finish, 0, fs, start)
+		_, err := c.handleApinext(valueString(courseItem["userCourseId"]), valueString(courseItem["resourceId"]), valueString(task["userProjectId"]), nonstr, total, apinextNo, finish, fs, start)
 		return err
 	}
 
