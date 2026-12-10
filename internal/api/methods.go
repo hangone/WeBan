@@ -449,7 +449,18 @@ func (a *API) ExamRecordQuestion(userExamPlanID, questionID string, useTime int,
 	if len(answerIDs) > 0 {
 		data = append(data, kv{"answerIds", strings.Join(answerIDs, ",")})
 	}
-	return a.postPharos("/pharos/exam/recordQuestion.do", data, 10, 3)
+	bodyFields := a.withTenant(data)
+	return a.postDecode(&call{
+		method:         http.MethodPost,
+		url:            baseURL + "/pharos/exam/recordQuestion.do",
+		query:          []kv{{"timestamp", timestamp(10, 3)}},
+		body:           []byte(encodeForm(bodyFields)),
+		header:         mainHeaders(),
+		retryTransport: true,
+		logQuery:       true,
+		logData:        bodyFields,
+		logDataOn:      true,
+	})
 }
 
 func (a *API) ExamSubmitPaper(userExamPlanID string) (map[string]any, error) {

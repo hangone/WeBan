@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -22,16 +24,17 @@ import (
 )
 
 const (
-	baseURL        = "https://weiban.mycourse.cn"
-	chromeUA       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-	defaultTimeout = 15 * time.Second
-	dialTimeout    = 9050 * time.Millisecond
-
-	mainOrigin  = "https://weiban.mycourse.cn"
-	mainReferer = "https://weiban.mycourse.cn/"
-	mainCT      = "application/x-www-form-urlencoded;charset=UTF-8"
-	formCT      = "application/x-www-form-urlencoded"
-	formCTSpace = "application/x-www-form-urlencoded; charset=UTF-8"
+	baseURL             = "https://weiban.mycourse.cn"
+	chromeUA            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+	defaultTimeout      = 15 * time.Second
+	dialTimeout         = 9050 * time.Millisecond
+	transportRetryLimit = 3
+	transportRetryDelay = time.Second
+	mainOrigin          = "https://weiban.mycourse.cn"
+	mainReferer         = "https://weiban.mycourse.cn/"
+	mainCT              = "application/x-www-form-urlencoded;charset=UTF-8"
+	formCT              = "application/x-www-form-urlencoded"
+	formCTSpace         = "application/x-www-form-urlencoded; charset=UTF-8"
 
 	mcwkOrigin  = "https://mcwk.mycourse.cn"
 	mcwkReferer = "https://mcwk.mycourse.cn/"
@@ -46,6 +49,7 @@ type API struct {
 	headers http.Header
 	client  *http.Client
 	bare    *http.Client
+	sleep   func(time.Duration)
 }
 
 func New(account, password string, user map[string]any, debug bool, log *logx.Logger) *API {
@@ -75,6 +79,7 @@ func New(account, password string, user map[string]any, debug bool, log *logx.Lo
 		headers:  h,
 		client:   &http.Client{Transport: tr, Jar: jar},
 		bare:     &http.Client{Transport: bareTr},
+		sleep:    time.Sleep,
 	}
 }
 
@@ -96,19 +101,20 @@ func (a *API) GetRaw(rawURL string, query url.Values, header map[string]string, 
 }
 
 type call struct {
-	method    string
-	url       string
-	query     []kv
-	body      []byte
-	header    map[string]string
-	drop      []string
-	timeout   time.Duration
-	autoForm  bool
-	logQuery  bool
-	logData   []kv
-	logDataOn bool
-	logJSON   []kv
-	logJSONOn bool
+	method         string
+	url            string
+	query          []kv
+	body           []byte
+	header         map[string]string
+	drop           []string
+	timeout        time.Duration
+	retryTransport bool
+	autoForm       bool
+	logQuery       bool
+	logData        []kv
+	logDataOn      bool
+	logJSON        []kv
+	logJSONOn      bool
 }
 
 func newTransport() *http.Transport {
@@ -228,31 +234,75 @@ func (a *API) roundTrip(c *call) (int, []byte, error) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	var rdr io.Reader
-	if c.body != nil {
-		rdr = strings.NewReader(string(c.body))
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		var rdr io.Reader
+		if c.body != nil {
+			rdr = bytes.NewReader(c.body)
+		}
+		req, err := http.NewRequestWithContext(ctx, c.method, finalURL, rdr)
+		if err != nil {
+			cancel()
+			a.logTransport(c.method, c.url, err)
+			return 0, nil, err
+		}
+		req.Header = a.mergeHeaders(c)
+		resp, err := a.client.Do(req)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			cancel()
+			if c.retryTransport && attempt < transportRetryLimit && retryableTransportError(err) {
+				a.waitTransportRetry(c, err, attempt)
+				continue
+			}
+			a.logTransport(c.method, c.url, err)
+			return 0, nil, err
+		}
+		b, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			if c.retryTransport && attempt < transportRetryLimit && retryableTransportError(readErr) {
+				a.waitTransportRetry(c, readErr, attempt)
+				continue
+			}
+			a.logTransport(c.method, c.url, readErr)
+			return 0, nil, readErr
+		}
+		a.logResponse(c.method, c.url, resp.StatusCode, resp.Header, b)
+		return resp.StatusCode, b, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, c.method, finalURL, rdr)
-	if err != nil {
-		a.logTransport(c.method, c.url, err)
-		return 0, nil, err
+}
+
+func retryableTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
 	}
-	req.Header = a.mergeHeaders(c)
-	resp, err := a.client.Do(req)
-	if err != nil {
-		a.logTransport(c.method, c.url, err)
-		return 0, nil, err
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		a.logTransport(c.method, c.url, err)
-		return 0, nil, err
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
 	}
-	a.logResponse(c.method, c.url, resp.StatusCode, resp.Header, b)
-	return resp.StatusCode, b, nil
+	return errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+func (a *API) waitTransportRetry(c *call, err error, attempt int) {
+	delay := transportRetryDelay * time.Duration(1<<attempt)
+	if a.Log != nil {
+		a.Log.Warningf("%s %s 请求异常，%s 后重试（第 %d/%d 次）：%s", c.method, c.url, delay, attempt+1, transportRetryLimit, err)
+	}
+	if a.sleep != nil {
+		a.sleep(delay)
+		return
+	}
+	time.Sleep(delay)
 }
 
 func buildURL(raw string, query []kv) (string, error) {
