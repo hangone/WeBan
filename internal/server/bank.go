@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,14 +16,22 @@ import (
 	"github.com/hangone/WeBan/internal/paths"
 )
 
-var punct = string([]rune{
-	'（', '）', '(', ')', '【', '】', '[', ']', '「', '」', '『', '』',
-	'《', '》', '〈', '〉', '｛', '｝', '{', '}', '＜', '＞', '<', '>',
-	'：', ':', '，', ',', '。', '.', '；', ';', '、', '!', '！', '?', '？',
-	'-', '—', '－', '_', '~', '～', '·', '…', '"', '\'', '“', '”', '‘', '’',
-})
+// A reload publishes a new index. Readers keep the old one for their whole batch.
+type answerIndex map[string]*answerEntry
 
-func indexAnswers(raw []byte) (map[string]map[string]any, error) {
+type answerEntry struct {
+	kind    any
+	answers []string
+	targets []answerTarget
+	err     error
+}
+
+type answerTarget struct {
+	text         string
+	allowPartial bool
+}
+
+func indexAnswers(raw []byte) (answerIndex, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -33,7 +41,7 @@ func indexAnswers(raw []byte) (map[string]map[string]any, error) {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return nil, errf("题库不是 JSON 对象")
 	}
-	index := map[string]map[string]any{}
+	index := make(answerIndex)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -49,7 +57,17 @@ func indexAnswers(raw []byte) (map[string]map[string]any, error) {
 		if key == "" || !ok {
 			continue
 		}
-		index[key] = m
+		// Report malformed options only when the corresponding title is requested.
+		answers, err := correctTexts(m)
+		prepared := &answerEntry{kind: m["type"], answers: answers, err: err}
+		for _, answer := range answers {
+			if target := normalize(answer); target != "" {
+				prepared.targets = append(prepared.targets, answerTarget{
+					text: target, allowPartial: utf8.RuneCountInString(target) >= 4,
+				})
+			}
+		}
+		index[key] = prepared
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil, err
@@ -61,36 +79,28 @@ func indexAnswers(raw []byte) (map[string]map[string]any, error) {
 }
 
 func normalize(text string) string {
-	if text == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(text))
-	for _, r := range text {
-		switch {
-		case r >= 0xFF01 && r <= 0xFF5E:
+	return strings.Map(func(r rune) rune {
+		if r >= 0xFF01 && r <= 0xFF5E {
 			r -= 0xFEE0
-		case r == 0x3000:
-			r = ' '
 		}
-		b.WriteRune(unicode.ToLower(r))
-	}
-	s := b.String()
-	b.Reset()
-	for _, r := range s {
-		if unicode.IsSpace(r) || strings.ContainsRune(punct, r) {
-			continue
+		switch r {
+		case '(', ')', '【', '】', '[', ']', '「', '」', '『', '』', '《', '》', '〈', '〉',
+			'{', '}', '<', '>', ':', ',', '。', '.', ';', '、', '!', '?', '-', '—',
+			'_', '~', '·', '…', '"', '\'', '“', '”', '‘', '’':
+			return -1
 		}
-		b.WriteRune(r)
-	}
-	return b.String()
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, text)
 }
 
 type answerBank struct {
 	mu      sync.Mutex
 	path    string
 	source  string
-	index   map[string]map[string]any
+	index   answerIndex
 	mtime   time.Time
 	loaded  bool
 	errText string
@@ -112,15 +122,19 @@ func (b *answerBank) load(force bool) int {
 
 func (b *answerBank) loadLocked(force bool) int {
 	source := b.path
+	var st os.FileInfo
+	var err error
 	if source == paths.BundleAnswerPath {
 		for _, path := range []string{paths.RootAnswerPath, paths.AnswerPath, paths.BundleAnswerPath} {
-			if _, err := os.Stat(path); err == nil {
-				source = path
+			source = path
+			st, err = os.Stat(source)
+			if err == nil {
 				break
 			}
 		}
+	} else {
+		st, err = os.Stat(source)
 	}
-	st, err := os.Stat(source)
 	var mtime time.Time
 	var raw []byte
 	if err != nil {
@@ -173,123 +187,75 @@ func (b *answerBank) errorText() string {
 	return b.errText
 }
 
-func (b *answerBank) lookup(title string) map[string]any {
+func (b *answerBank) snapshot() answerIndex {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.loadLocked(false)
 	if b.index == nil {
-		return nil
+		return answerIndex{}
 	}
-	return b.index[normalize(title)]
+	return b.index
 }
 
 type pick struct {
-	Hit       bool
-	Type      any
-	Answers   []string
-	Indexes   []int
-	MatchedBy string
-	hasMatch  bool
-	ID        json.RawMessage
-	withID    bool
+	Hit bool `json:"hit"`
+	*answerMatch
+	ID json.RawMessage `json:"id,omitempty"`
 }
 
-func (p pick) MarshalJSON() ([]byte, error) {
-	var buf []byte
-	buf = append(buf, `{"hit":`...)
-	if p.Hit {
-		buf = append(buf, "true"...)
-	} else {
-		buf = append(buf, "false"...)
-	}
-	if p.hasMatch || p.Hit {
-		buf = append(buf, `,"type":`...)
-		buf = appendJSON(buf, p.Type)
-		buf = append(buf, `,"answers":`...)
-		if p.Answers == nil {
-			p.Answers = []string{}
-		}
-		buf = appendJSON(buf, p.Answers)
-		buf = append(buf, `,"indexes":`...)
-		if p.Indexes == nil {
-			p.Indexes = []int{}
-		}
-		buf = appendJSON(buf, p.Indexes)
-		buf = append(buf, `,"matchedBy":`...)
-		buf = appendJSON(buf, p.MatchedBy)
-	}
-	if p.withID {
-		buf = append(buf, `,"id":`...)
-		if len(p.ID) == 0 {
-			buf = append(buf, "null"...)
-		} else {
-			buf = append(buf, p.ID...)
-		}
-	}
-	buf = append(buf, '}')
-	return buf, nil
+type answerMatch struct {
+	Type      any      `json:"type"`
+	Answers   []string `json:"answers"`
+	Indexes   []int    `json:"indexes"`
+	MatchedBy string   `json:"matchedBy"`
 }
 
 func (b *answerBank) pick(title string, options []string) (pick, error) {
-	entry := b.lookup(title)
+	return b.snapshot().pick(title, options)
+}
+
+func (index answerIndex) pick(title string, options []string) (pick, error) {
+	entry := index[normalize(title)]
 	if entry == nil {
 		return pick{Hit: false}, nil
 	}
-	answers, err := correctTexts(entry)
-	if err != nil {
-		return pick{}, err
+	if entry.err != nil {
+		return pick{}, entry.err
 	}
-	out := pick{
-		Hit:       true,
-		Type:      entry["type"],
-		Answers:   answers,
+	out := pick{Hit: true, answerMatch: &answerMatch{
+		Type:      entry.kind,
+		Answers:   slices.Clone(entry.answers),
 		Indexes:   []int{},
 		MatchedBy: "text",
-		hasMatch:  true,
-	}
+	}}
 	if len(options) == 0 {
 		return out, nil
 	}
-	normOpts := make([]string, len(options))
-	for i, o := range options {
-		normOpts[i] = normalize(o)
-	}
-	var indexes []int
-	for _, want := range answers {
-		target := normalize(want)
-		if target == "" {
-			continue
-		}
-		for i, opt := range normOpts {
+	indexes := make([]int, 0, min(len(entry.targets), len(options)))
+	normOpts := make([]string, 0, len(options))
+	for _, target := range entry.targets {
+		for i, option := range options {
+			if i == len(normOpts) {
+				normOpts = append(normOpts, normalize(option))
+			}
+			opt := normOpts[i]
 			if opt == "" {
 				continue
 			}
-			if opt == target || (utf8.RuneCountInString(target) >= 4 && (strings.Contains(opt, target) || strings.Contains(target, opt))) {
-				if !containsInt(indexes, i) {
+			if opt == target.text || (target.allowPartial && (strings.Contains(opt, target.text) || strings.Contains(target.text, opt))) {
+				if !slices.Contains(indexes, i) {
 					indexes = append(indexes, i)
 				}
 				break
 			}
 		}
 	}
-	sort.Ints(indexes)
-	if indexes == nil {
-		indexes = []int{}
-	}
+	slices.Sort(indexes)
 	out.Indexes = indexes
 	if len(indexes) == 0 {
 		out.MatchedBy = "none"
 	}
 	return out, nil
-}
-
-func containsInt(list []int, n int) bool {
-	for _, v := range list {
-		if v == n {
-			return true
-		}
-	}
-	return false
 }
 
 func correctTexts(entry map[string]any) ([]string, error) {
@@ -346,7 +312,7 @@ func optionTexts(body map[string]any) []string {
 	if !ok {
 		return nil
 	}
-	var texts []string
+	texts := make([]string, 0, len(list))
 	for _, item := range list {
 		var s string
 		if m, ok := item.(map[string]any); ok {

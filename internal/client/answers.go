@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,34 +20,30 @@ import (
 )
 
 func (c *Client) SyncAnswers() error {
-	return c.syncAnswers()
+	return c.syncAnswers(c.visitExamHistory)
 }
 
 func readTextWithRetry(path string) (string, error) {
-	delays := []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
-	var last error
-	for attempt := 0; attempt < 3; attempt++ {
+	data, err := readAnswerFile(path)
+	return string(data), err
+}
+
+func readAnswerFile(path string) ([]byte, error) {
+	delays := [...]time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
 		b, err := os.ReadFile(path)
 		if err == nil {
 			if !utf8.Valid(b) {
-				return "", errors.New("'utf-8' codec can't decode byte")
+				return nil, errors.New("'utf-8' codec can't decode byte")
 			}
-			return string(b), nil
-		}
-		if os.IsNotExist(err) {
-			return "", err
+			return b, nil
 		}
 		var pe *os.PathError
-		if !errors.As(err, &pe) {
-			return "", err
-		}
-		last = err
-		if attempt == 2 {
-			return "", err
+		if attempt == len(delays) || os.IsNotExist(err) || !errors.As(err, &pe) {
+			return nil, err
 		}
 		time.Sleep(delays[attempt])
 	}
-	return "", last
 }
 
 func pathExists(path string) bool {
@@ -54,7 +51,49 @@ func pathExists(path string) bool {
 	return err == nil
 }
 
+// Study and exam callers only read the published maps. Replace the entire
+// snapshot on a change so earlier readers can finish with the previous one.
+type answerCache struct {
+	mu       sync.Mutex
+	fileData []byte
+	embedded string
+	bank     answerBank
+	synced   bool
+}
+
+// Compare the contents because an in-place edit can preserve size and mtime.
+func sameAnswerFile(path string, data []byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [64 << 10]byte
+	for {
+		n, err := f.Read(buf[:])
+		if n > len(data) || !bytes.Equal(buf[:n], data[:n]) {
+			return false
+		}
+		data = data[n:]
+		if err != nil {
+			return err == io.EOF && len(data) == 0
+		}
+	}
+}
+
+func (cache *answerCache) savedFile(path string) []byte {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.synced && sameAnswerFile(path, cache.fileData) {
+		return cache.fileData
+	}
+	return nil
+}
+
 func (c *Client) loadAnswers(warn bool) (answerBank, error) {
+	cache := &c.answers
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	candidates := make([]string, 0, 3)
 	for _, p := range []string{paths.RootAnswerPath, paths.AnswerPath, paths.BundleAnswerPath} {
 		if pathExists(p) {
@@ -62,25 +101,35 @@ func (c *Client) loadAnswers(warn bool) (answerBank, error) {
 		}
 	}
 	if len(candidates) == 0 {
-		candidates = []string{paths.BundleAnswerPath}
+		candidates = append(candidates, paths.BundleAnswerPath)
 	}
 	var reasons []string
 	for _, p := range candidates {
-		text, err := readTextWithRetry(p)
+		if cache.fileData != nil && sameAnswerFile(p, cache.fileData) {
+			return cache.bank, nil
+		}
+		data, err := readAnswerFile(p)
 		if err != nil {
 			reasons = append(reasons, p+": "+err.Error())
 			continue
 		}
-		bank, err := parseAnswers(text)
+		bank, err := parseAnswers(data)
 		if err != nil {
 			reasons = append(reasons, p+": "+err.Error())
 			continue
 		}
+		cache.fileData, cache.embedded, cache.bank = data, "", bank
+		cache.synced = false
 		return bank, nil
 	}
 	if assets.Answers != "" {
-		bank, err := parseAnswers(assets.Answers)
+		if cache.embedded == assets.Answers {
+			return cache.bank, nil
+		}
+		bank, err := parseAnswers([]byte(assets.Answers))
 		if err == nil {
+			cache.fileData, cache.embedded, cache.bank = nil, assets.Answers, bank
+			cache.synced = false
 			return bank, nil
 		}
 		reasons = append(reasons, "内置题库: "+err.Error())
@@ -93,9 +142,9 @@ func (c *Client) loadAnswers(warn bool) (answerBank, error) {
 	return nil, &AnswerBankError{Message: "题库不可用（" + reason + "）"}
 }
 
-func parseAnswers(text string) (answerBank, error) {
+func parseAnswers(data []byte) (answerBank, error) {
 	var raw any
-	if err := json.Unmarshal([]byte(text), &raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
 	obj, ok := raw.(map[string]any)
@@ -105,14 +154,15 @@ func parseAnswers(text string) (answerBank, error) {
 		}
 		return nil, fmt.Errorf("'%T' object has no attribute 'items'", raw)
 	}
-	bank := answerBank{}
+	bank := make(answerBank, len(obj))
 	for title, options := range obj {
-		q, ok := options.(map[string]any)
-		if !ok {
-			if options == nil {
-				return nil, fmt.Errorf("'NoneType' object has no attribute 'get'")
-			}
-			return nil, fmt.Errorf("'%T' object has no attribute 'get'", options)
+		q, err := attrMap(options)
+		if err != nil {
+			return nil, err
+		}
+		list, err := optionListOf(q)
+		if err != nil {
+			return nil, err
 		}
 		cleanTitle := course.CleanText(title)
 		set := bank[cleanTitle]
@@ -120,28 +170,10 @@ func parseAnswers(text string) (answerBank, error) {
 			set = map[string]struct{}{}
 			bank[cleanTitle] = set
 		}
-		rawList, ok := q["optionList"]
-		if !ok {
-			continue
-		}
-		if rawList == nil {
-			return nil, fmt.Errorf("'NoneType' object is not iterable")
-		}
-		list, ok := rawList.([]any)
-		if !ok {
-			return nil, fmt.Errorf("'%T' object is not iterable", rawList)
-		}
 		for _, item := range list {
-			opt, ok := item.(map[string]any)
-			if !ok {
-				if item == nil {
-					return nil, fmt.Errorf("'NoneType' object is not subscriptable")
-				}
-				return nil, fmt.Errorf("'%T' object is not subscriptable", item)
-			}
-			content, ok := opt["content"]
-			if !ok {
-				return nil, fmt.Errorf("'content'")
+			opt, err := optionFields(item)
+			if err != nil {
+				return nil, err
 			}
 			correct, ok := opt["isCorrect"]
 			if !ok {
@@ -150,12 +182,9 @@ func parseAnswers(text string) (answerBank, error) {
 			if !isCorrect1(correct) {
 				continue
 			}
-			text, ok := content.(string)
-			if !ok {
-				if content == nil {
-					return nil, fmt.Errorf("'NoneType' object is not iterable")
-				}
-				return nil, fmt.Errorf("'%T' object is not iterable", content)
+			text, err := optionText(opt["content"])
+			if err != nil {
+				return nil, err
 			}
 			set[course.CleanText(text)] = struct{}{}
 		}
@@ -168,50 +197,76 @@ type answerPair struct {
 	val any
 }
 
-func (c *Client) syncAnswers() error {
+func (c *Client) syncAnswers(visitHistory func(merge func(any) error) error) error {
 	if err := os.MkdirAll(paths.AnswerDir, 0o755); err != nil {
 		c.log.Errorf("题库目录不可用（%s）：%s，跳过题库同步", paths.AnswerDir, err.Error())
 		return nil
 	}
 	var existing string
-	hasExisting := false
 	for _, p := range []string{paths.RootAnswerPath, paths.AnswerPath, paths.BundleAnswerPath} {
 		if pathExists(p) {
 			existing = p
-			hasExisting = true
 			break
 		}
 	}
-	needDownload := !hasExisting && assets.Answers == ""
-	var pairs []answerPair
-	if hasExisting || assets.Answers != "" {
-		text := assets.Answers
+	writePath := paths.AnswerPath
+	if existing != "" && existing != paths.BundleAnswerPath {
+		writePath = existing
+	}
+
+	// Decode a previously saved snapshot only when a review adds work.
+	var saved []byte
+	if existing == writePath {
+		saved = c.answers.savedFile(existing)
+	}
+	var bank normalizedAnswers
+	if saved == nil {
 		var err error
-		if hasExisting {
-			text, err = readTextWithRetry(existing)
-		}
-		if err != nil {
-			needDownload = true
-		} else {
-			val, ps, derr := decodeAnswers(text)
-			if derr != nil || !answerObject(val) {
-				needDownload = true
-			} else {
-				pairs = ps
-			}
+		bank, err = c.loadSyncBank(existing)
+		if err != nil || bank == nil {
+			return err
 		}
 	}
-	if needDownload {
+	merge := func(question any) error {
+		if bank == nil {
+			pairs, err := decodeAnswers(string(saved))
+			if err != nil {
+				return err
+			}
+			bank, err = normalizeAnswers(pairs)
+			if err != nil {
+				return err
+			}
+		}
+		return mergeServerQuestion(c, bank, question)
+	}
+	if err := visitHistory(merge); err != nil || bank == nil {
+		return err
+	}
+	return c.saveAnswers(writePath, bank)
+}
+
+func (c *Client) loadSyncBank(existing string) (normalizedAnswers, error) {
+	text := assets.Answers
+	var err error
+	if existing != "" {
+		text, err = readTextWithRetry(existing)
+	}
+	var pairs []answerPair
+	if err == nil && text != "" {
+		pairs, err = decodeAnswers(text)
+	}
+	if err != nil || len(pairs) == 0 {
 		c.log.Info("题库不存在或格式错误，正在下载...")
 		remote, err := c.api.DownloadAnswer()
 		if err != nil {
 			c.log.Warningf("题库下载失败：%s，回退本地题库", err.Error())
 		} else {
 			c.log.Success("题库已从远程下载")
-			val, ps, derr := decodeAnswers(remote)
+			ps, derr := decodeAnswers(remote)
 			if derr != nil {
 				c.log.Errorf("下载的题库格式无效：%s", derr.Error())
-			} else if answerObject(val) {
+			} else if len(ps) > 0 {
 				c.writeAnswerBank(remote)
 				pairs = ps
 			} else {
@@ -223,44 +278,19 @@ func (c *Client) syncAnswers() error {
 			pairs, ok = c.fallbackLocalBank()
 			if !ok {
 				c.log.Warning("本地无可用题库，本次跳过题库同步")
-				return nil
+				return nil, nil
 			}
 		}
 	}
-	if len(pairs) == 0 {
-		c.log.Error("题库加载失败")
-		return nil
-	}
-	bank, err := normalizeAnswers(pairs)
+	return normalizeAnswers(pairs)
+}
+
+func (c *Client) saveAnswers(writePath string, bank normalizedAnswers) error {
+	output, err := bank.byTitle()
 	if err != nil {
 		return err
 	}
-	keyByClean := map[string]string{}
-	for title := range bank {
-		keyByClean[course.CleanText(title)] = title
-	}
-	ids, err := c.collectProjectIDs()
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := c.mergeExamHistory(bank, keyByClean, id); err != nil {
-			return err
-		}
-	}
-	mergedPairs := make([]answerPair, 0, len(bank))
-	for title, entry := range bank {
-		mergedPairs = append(mergedPairs, answerPair{key: title, val: entry})
-	}
-	bank, err = normalizeAnswers(mergedPairs)
-	if err != nil {
-		return err
-	}
-	writePath := paths.AnswerPath
-	if hasExisting && existing != paths.BundleAnswerPath {
-		writePath = existing
-	}
-	body, err := marshalAnswerBank(bank)
+	body, err := marshalAnswerBank(output)
 	if err != nil {
 		return err
 	}
@@ -268,10 +298,36 @@ func (c *Client) syncAnswers() error {
 		c.log.Errorf("题库保存失败（%s）：%s，本次结果未落盘", writePath, err.Error())
 		return nil
 	}
-	if err := os.WriteFile(writePath, body, 0o644); err != nil {
-		c.log.Errorf("题库保存失败（%s）：%s，本次结果未落盘", writePath, err.Error())
+	cache := &c.answers
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	// Avoid triggering a server reload when the file already matches.
+	if !sameAnswerFile(writePath, body) {
+		if err := os.WriteFile(writePath, body, 0o644); err != nil {
+			c.log.Errorf("题库保存失败（%s）：%s，本次结果未落盘", writePath, err.Error())
+			return nil
+		}
 	}
+	if !bytes.Equal(cache.fileData, body) {
+		cache.fileData, cache.embedded, cache.bank = body, "", bank.correctAnswers()
+	}
+	cache.synced = true
 	return nil
+}
+
+// Reuse the title and option keys cleaned during the merge for the first load.
+func (bank normalizedAnswers) correctAnswers() answerBank {
+	answers := make(answerBank, len(bank))
+	for title, q := range bank {
+		set := map[string]struct{}{}
+		for text, i := range q.index {
+			if isCorrect1(q.Options[i].Correct) {
+				set[text] = struct{}{}
+			}
+		}
+		answers[title] = set
+	}
+	return answers
 }
 
 func (c *Client) writeAnswerBank(text string) {
@@ -291,20 +347,20 @@ func (c *Client) fallbackLocalBank() ([]answerPair, bool) {
 			c.log.Debugf("本地题库不可用（%s）：%s", p, err.Error())
 			continue
 		}
-		val, pairs, derr := decodeAnswers(text)
+		pairs, derr := decodeAnswers(text)
 		if derr != nil {
 			c.log.Debugf("本地题库不可用（%s）：%s", p, derr.Error())
 			continue
 		}
-		if answerObject(val) {
+		if len(pairs) > 0 {
 			c.writeAnswerBank(text)
 			return pairs, true
 		}
 		c.log.Warningf("本地题库格式无效（%s），继续尝试其他来源", p)
 	}
 	if assets.Answers != "" {
-		val, pairs, err := decodeAnswers(assets.Answers)
-		if err == nil && answerObject(val) {
+		pairs, err := decodeAnswers(assets.Answers)
+		if err == nil && len(pairs) > 0 {
 			c.writeAnswerBank(assets.Answers)
 			return pairs, true
 		}
@@ -312,42 +368,33 @@ func (c *Client) fallbackLocalBank() ([]answerPair, bool) {
 	return nil, false
 }
 
-func answerObject(v any) bool {
-	m, ok := v.(map[string]any)
-	return ok && len(m) > 0
-}
-
-func decodeAnswers(text string) (any, []answerPair, error) {
+func decodeAnswers(text string) ([]answerPair, error) {
 	dec := json.NewDecoder(strings.NewReader(text))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
 		var v any
-		if err := json.Unmarshal([]byte(text), &v); err != nil {
-			return nil, nil, err
-		}
-		return v, nil, nil
+		return nil, json.Unmarshal([]byte(text), &v)
 	}
-	obj := map[string]any{}
 	var pairs []answerPair
 	index := map[string]int{}
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		key, ok := kt.(string)
 		if !ok {
-			return nil, nil, fmt.Errorf("json key")
+			return nil, fmt.Errorf("json key")
 		}
 		var val any
 		if err := dec.Decode(&val); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		obj[key] = val
+		// Exact keys keep their first position and last value before cleaning.
 		if i, seen := index[key]; seen {
 			pairs[i].val = val
 			continue
@@ -357,112 +404,79 @@ func decodeAnswers(text string) (any, []answerPair, error) {
 	}
 	end, err := dec.Token()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if d, ok := end.(json.Delim); !ok || d != '}' {
-		return nil, nil, fmt.Errorf("json object")
+		return nil, fmt.Errorf("json object")
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return nil, nil, fmt.Errorf("extra data")
+			return nil, fmt.Errorf("extra data")
 		}
-		return nil, nil, err
+		return nil, err
 	}
-	return obj, pairs, nil
+	return pairs, nil
 }
 
 type normOpt struct {
-	content string
-	correct any
+	Content string `json:"content"`
+	Correct any    `json:"isCorrect"`
 }
 
 type normQ struct {
-	title string
-	typ   any
-	opts  []normOpt
-	index map[string]int
+	Options []normOpt `json:"optionList"`
+	Type    any       `json:"type"`
+
+	title   string
+	index   map[string]int
+	pending []rawOption
 }
 
-func normalizeAnswers(pairs []answerPair) (map[string]any, error) {
-	var order []*normQ
-	byClean := map[string]*normQ{}
+type normalizedAnswers map[string]*normQ
+
+func normalizeAnswers(pairs []answerPair) (normalizedAnswers, error) {
+	bank := make(normalizedAnswers, len(pairs))
 	for _, pair := range pairs {
-		q, ok := pair.val.(map[string]any)
-		if !ok {
-			if pair.val == nil {
-				return nil, fmt.Errorf("'NoneType' object has no attribute 'get'")
-			}
-			return nil, fmt.Errorf("'%T' object has no attribute 'get'", pair.val)
-		}
-		cleanTitle := course.CleanText(pair.key)
-		entry := byClean[cleanTitle]
-		if entry == nil {
-			var typ any
-			if v, ok := q["type"]; ok {
-				typ = v
-			}
-			entry = &normQ{title: pair.key, typ: typ, index: map[string]int{}}
-			byClean[cleanTitle] = entry
-			order = append(order, entry)
-		} else if runeLen(pair.key) > runeLen(entry.title) {
-			entry.title = pair.key
+		q, err := attrMap(pair.val)
+		if err != nil {
+			return nil, err
 		}
 		list, err := optionListOf(q)
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range list {
-			opt, ok := item.(map[string]any)
-			if !ok {
-				if item == nil {
-					return nil, fmt.Errorf("'NoneType' object is not subscriptable")
-				}
-				return nil, fmt.Errorf("'%T' object is not subscriptable", item)
-			}
-			content, ok := opt["content"]
-			if !ok {
-				return nil, fmt.Errorf("'content'")
-			}
-			text, ok := content.(string)
-			if !ok {
-				if content == nil {
-					return nil, fmt.Errorf("'NoneType' object is not iterable")
-				}
-				return nil, fmt.Errorf("'%T' object is not iterable", content)
-			}
-			correct, ok := opt["isCorrect"]
-			if !ok {
-				return nil, fmt.Errorf("'isCorrect'")
-			}
-			key := course.CleanText(text)
-			if i, seen := entry.index[key]; seen {
-				old := &entry.opts[i]
-				if runeLen(text) > runeLen(old.content) {
-					old.content = text
-				}
-				if isCorrect1(correct) {
-					old.correct = 1
-				}
-				continue
-			}
-			entry.index[key] = len(entry.opts)
-			entry.opts = append(entry.opts, normOpt{content: text, correct: correct})
+		key := course.CleanText(pair.key)
+		entry := bank[key]
+		if entry == nil {
+			entry = newNormQ(pair.key, q["type"], len(list))
+			bank[key] = entry
+		} else if runeLen(pair.key) > runeLen(entry.title) {
+			entry.title = pair.key
+		}
+		if err := entry.mergeOptions(list, nil); err != nil {
+			return nil, err
 		}
 	}
-	out := map[string]any{}
-	for _, entry := range order {
-		opts := make([]any, 0, len(entry.opts))
-		for _, opt := range entry.opts {
-			opts = append(opts, map[string]any{
-				"content":   opt.content,
-				"isCorrect": opt.correct,
-			})
+	return bank, nil
+}
+
+func newNormQ(title string, typ any, size int) *normQ {
+	return &normQ{
+		title:   title,
+		Type:    typ,
+		Options: make([]normOpt, 0, size),
+		index:   make(map[string]int, size),
+	}
+}
+
+func (bank normalizedAnswers) byTitle() (map[string]*normQ, error) {
+	out := make(map[string]*normQ, len(bank))
+	for _, entry := range bank {
+		if err := entry.resolvePending(false); err != nil {
+			return nil, err
 		}
-		out[entry.title] = map[string]any{
-			"type":       entry.typ,
-			"optionList": opts,
-		}
+		out[entry.title] = entry
 	}
 	return out, nil
 }
@@ -641,7 +655,20 @@ func attrMap(v any) (map[string]any, error) {
 	return m, nil
 }
 
-func (c *Client) mergeExamHistory(bank map[string]any, keyByClean map[string]string, projectID any) error {
+func (c *Client) visitExamHistory(visit func(any) error) error {
+	ids, err := c.collectProjectIDs()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := c.visitProjectHistory(id, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) visitProjectHistory(projectID any, visit func(any) error) error {
 	plansRes, err := c.api.ExamListPlan(valueString(projectID))
 	if err != nil {
 		return err
@@ -707,7 +734,7 @@ func (c *Client) mergeExamHistory(bank map[string]any, keyByClean map[string]str
 				return err
 			}
 			for _, qraw := range questions {
-				if err := mergeServerQuestion(c, bank, keyByClean, qraw); err != nil {
+				if err := visit(qraw); err != nil {
 					return err
 				}
 			}
@@ -746,7 +773,7 @@ func questionsOf(data map[string]any) ([]any, error) {
 	return list, nil
 }
 
-func mergeServerQuestion(c *Client, bank map[string]any, keyByClean map[string]string, raw any) error {
+func mergeServerQuestion(c *Client, bank normalizedAnswers, raw any) error {
 	answer, ok := raw.(map[string]any)
 	if !ok {
 		if raw == nil {
@@ -766,8 +793,8 @@ func mergeServerQuestion(c *Client, bank map[string]any, keyByClean map[string]s
 		return fmt.Errorf("'%T' object is not iterable", titleRaw)
 	}
 	cleanTitle := course.CleanText(serverTitle)
-	oldKey, found := keyByClean[cleanTitle]
-	if !found {
+	entry := bank[cleanTitle]
+	if entry == nil {
 		list, err := copiedOptions(answer)
 		if err != nil {
 			return err
@@ -776,155 +803,149 @@ func mergeServerQuestion(c *Client, bank map[string]any, keyByClean map[string]s
 		if !ok {
 			return fmt.Errorf("'type'")
 		}
-		bank[serverTitle] = map[string]any{
-			"type":       typ,
-			"optionList": list,
-		}
-		keyByClean[cleanTitle] = serverTitle
+		entry = newNormQ(serverTitle, typ, len(list))
+		entry.pending = list
+		bank[cleanTitle] = entry
 		c.log.Infof("发现新题：%s", serverTitle)
-		for _, item := range list {
-			opt := item.(map[string]any)
-			c.log.Infof("发现题目：%s 新选项：%s", serverTitle, valueString(opt["content"]))
+		for _, opt := range list {
+			c.log.Infof("发现题目：%s 新选项：%s", serverTitle, valueString(opt.content))
 		}
 		return nil
 	}
-	entry, ok := bank[oldKey].(map[string]any)
-	if !ok {
-		return fmt.Errorf("'dict' object has no attribute 'get'")
-	}
-	if oldKey != serverTitle {
-		delete(bank, oldKey)
-		bank[serverTitle] = entry
-		keyByClean[cleanTitle] = serverTitle
-	}
-	opts, index, err := indexedOptions(entry)
-	if err != nil {
+	entry.title = serverTitle
+	if err := entry.resolvePending(true); err != nil {
 		return err
 	}
 	incoming, err := optionListOf(answer)
 	if err != nil {
 		return err
 	}
-	for _, item := range incoming {
-		opt, ok := item.(map[string]any)
-		if !ok {
-			if item == nil {
-				return fmt.Errorf("'NoneType' object is not subscriptable")
-			}
-			return fmt.Errorf("'%T' object is not subscriptable", item)
-		}
-		content, ok := opt["content"]
-		if !ok {
-			return fmt.Errorf("'content'")
-		}
-		text, ok := content.(string)
-		if !ok {
-			if content == nil {
-				return fmt.Errorf("'NoneType' object is not iterable")
-			}
-			return fmt.Errorf("'%T' object is not iterable", content)
-		}
-		correct, ok := opt["isCorrect"]
-		if !ok {
-			return fmt.Errorf("'isCorrect'")
-		}
-		key := course.CleanText(text)
-		i, seen := index[key]
-		if !seen {
-			index[key] = len(opts)
-			opts = append(opts, map[string]any{"content": text, "isCorrect": correct})
-			c.log.Infof("发现题目：%s 新选项：%s", serverTitle, text)
-			continue
-		}
-		old := opts[i]
-		merged := false
-		if isCorrect1(correct) && !isCorrect1(old["isCorrect"]) {
-			old["isCorrect"] = 1
-			merged = true
-		}
-		oldText, _ := old["content"].(string)
-		if runeLen(text) > runeLen(oldText) {
-			old["content"] = text
-			oldText = text
-			merged = true
-		}
-		if merged {
-			c.log.Infof("发现题目：%s 答案合并：%s", serverTitle, oldText)
-		}
+	if err := entry.mergeOptions(incoming, c); err != nil {
+		return err
 	}
-	list := make([]any, len(opts))
-	for i, opt := range opts {
-		list[i] = opt
-	}
-	entry["optionList"] = list
 	typ, ok := answer["type"]
 	if !ok {
 		return fmt.Errorf("'type'")
 	}
-	entry["type"] = typ
+	entry.Type = typ
 	return nil
 }
 
-func copiedOptions(answer map[string]any) ([]any, error) {
+func optionFields(item any) (map[string]any, error) {
+	opt, ok := item.(map[string]any)
+	if !ok {
+		if item == nil {
+			return nil, fmt.Errorf("'NoneType' object is not subscriptable")
+		}
+		return nil, fmt.Errorf("'%T' object is not subscriptable", item)
+	}
+	if _, ok := opt["content"]; !ok {
+		return nil, fmt.Errorf("'content'")
+	}
+	return opt, nil
+}
+
+func optionText(content any) (string, error) {
+	text, ok := content.(string)
+	if !ok {
+		if content == nil {
+			return "", fmt.Errorf("'NoneType' object is not iterable")
+		}
+		return "", fmt.Errorf("'%T' object is not iterable", content)
+	}
+	return text, nil
+}
+
+// A new question checks field presence immediately, but validates text only
+// on its next appearance or when the bank is written.
+type rawOption struct {
+	content any
+	correct any
+}
+
+func copiedOptions(answer map[string]any) ([]rawOption, error) {
 	list, err := optionListOf(answer)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]any, 0, len(list))
+	out := make([]rawOption, 0, len(list))
 	for _, item := range list {
-		opt, ok := item.(map[string]any)
-		if !ok {
-			if item == nil {
-				return nil, fmt.Errorf("'NoneType' object is not subscriptable")
-			}
-			return nil, fmt.Errorf("'%T' object is not subscriptable", item)
-		}
-		content, ok := opt["content"]
-		if !ok {
-			return nil, fmt.Errorf("'content'")
+		opt, err := optionFields(item)
+		if err != nil {
+			return nil, err
 		}
 		correct, ok := opt["isCorrect"]
 		if !ok {
 			return nil, fmt.Errorf("'isCorrect'")
 		}
-		out = append(out, map[string]any{"content": content, "isCorrect": correct})
+		out = append(out, rawOption{content: opt["content"], correct: correct})
 	}
 	return out, nil
 }
 
-func indexedOptions(entry map[string]any) ([]map[string]any, map[string]int, error) {
-	list, err := optionListOf(entry)
-	if err != nil {
-		return nil, nil, err
-	}
-	opts := make([]map[string]any, 0, len(list))
-	index := map[string]int{}
-	for _, item := range list {
-		opt, ok := item.(map[string]any)
-		if !ok {
-			if item == nil {
-				return nil, nil, fmt.Errorf("'NoneType' object is not subscriptable")
-			}
-			return nil, nil, fmt.Errorf("'%T' object is not subscriptable", item)
-		}
-		content, ok := opt["content"]
-		if !ok {
-			return nil, nil, fmt.Errorf("'content'")
-		}
-		text, ok := content.(string)
-		if !ok {
-			if content == nil {
-				return nil, nil, fmt.Errorf("'NoneType' object is not iterable")
-			}
-			return nil, nil, fmt.Errorf("'%T' object is not iterable", content)
+func (q *normQ) resolvePending(repeated bool) error {
+	for _, opt := range q.pending {
+		text, err := optionText(opt.content)
+		if err != nil {
+			return err
 		}
 		key := course.CleanText(text)
-		if i, seen := index[key]; seen {
-			opts[i] = opt
-			continue
+		// Reindexing before another review keeps the last duplicate in
+		// the first slot. Final normalization combines duplicates instead.
+		if repeated {
+			if i, seen := q.index[key]; seen {
+				q.Options[i] = normOpt{Content: text, Correct: opt.correct}
+				continue
+			}
 		}
-		index[key] = len(opts)
-		opts = append(opts, opt)
+		q.mergeOption(key, text, opt.correct, nil)
 	}
-	return opts, index, nil
+	q.pending = nil
+	return nil
+}
+
+func (q *normQ) mergeOptions(list []any, c *Client) error {
+	for _, item := range list {
+		opt, err := optionFields(item)
+		if err != nil {
+			return err
+		}
+		text, err := optionText(opt["content"])
+		if err != nil {
+			return err
+		}
+		correct, ok := opt["isCorrect"]
+		if !ok {
+			return fmt.Errorf("'isCorrect'")
+		}
+		q.mergeOption(course.CleanText(text), text, correct, c)
+	}
+	return nil
+}
+
+func (q *normQ) mergeOption(key, text string, correct any, c *Client) {
+	i, seen := q.index[key]
+	if !seen {
+		q.index[key] = len(q.Options)
+		q.Options = append(q.Options, normOpt{Content: text, Correct: correct})
+		if c != nil {
+			c.log.Infof("发现题目：%s 新选项：%s", q.title, text)
+		}
+		return
+	}
+	old := &q.Options[i]
+	merged := false
+	// Local normalization converts a duplicate true to 1. A review only
+	// upgrades incorrect options, preserving an existing boolean true.
+	if isCorrect1(correct) && (c == nil || !isCorrect1(old.Correct)) {
+		old.Correct = 1
+		merged = true
+	}
+	if runeLen(text) > runeLen(old.Content) {
+		old.Content = text
+		merged = true
+	}
+	if merged && c != nil {
+		c.log.Infof("发现题目：%s 答案合并：%s", q.title, old.Content)
+	}
 }

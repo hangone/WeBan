@@ -54,6 +54,7 @@ type Client struct {
 	ai              map[string]any
 	aiKeyWarned     bool
 	remote          *remoteCaptcha
+	answers         answerCache
 }
 
 type etaCourse struct {
