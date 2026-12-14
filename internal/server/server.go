@@ -566,7 +566,7 @@ func handleQuery(body map[string]any) (int, any, error) {
 		return 0, nil, err
 	}
 	matched := "None"
-	if result.hasMatch {
+	if result.Hit {
 		matched = result.MatchedBy
 	}
 	logMessage("INFO", "answer query hit=%s matchedBy=%s", boolString(result.Hit), matched)
@@ -586,51 +586,42 @@ func handleMatch(body map[string]any) (int, any, error) {
 		return 0, nil, httpErr("单次最多 200 题", 413)
 	}
 	results := make([]pick, 0, len(items))
+	var index answerIndex
 	hits := 0
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok {
-			results = append(results, pick{withID: true, ID: json.RawMessage("null")})
+			results = append(results, pick{ID: json.RawMessage("null")})
 			continue
 		}
 		var r pick
 		title := orText(m["title"])
 		if title != "" {
+			if index == nil {
+				index = bank.snapshot()
+			}
 			var err error
-			r, err = bank.pick(title, optionTexts(m))
+			r, err = index.pick(title, optionTexts(m))
 			if err != nil {
 				return 0, nil, err
 			}
 		}
-		r.withID = true
-		if id, exists := m["id"]; exists {
-			r.ID = appendJSON(nil, id)
-		} else {
-			r.ID = json.RawMessage("null")
-		}
+		r.ID = appendJSON(nil, m["id"])
 		if r.Hit {
 			hits++
 		}
 		results = append(results, r)
 	}
 	logMessage("INFO", "answer match %d/%d", hits, len(results))
-	return 200, matchBody(len(results), hits, results), nil
+	bodyJSON := matchResponse{OK: true, Total: len(results), Hits: hits, Results: results}
+	return 200, rawMsg{appendJSON(nil, bodyJSON)}, nil
 }
 
-func matchBody(total, hits int, results []pick) rawMsg {
-	buf := append([]byte(`{"ok":true,"total":`), strconv.AppendInt(nil, int64(total), 10)...)
-	buf = append(buf, `,"hits":`...)
-	buf = strconv.AppendInt(buf, int64(hits), 10)
-	buf = append(buf, `,"results":[`...)
-	for i, r := range results {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		part, _ := r.MarshalJSON()
-		buf = append(buf, part...)
-	}
-	buf = append(buf, "]}"...)
-	return rawMsg{buf}
+type matchResponse struct {
+	OK      bool   `json:"ok"`
+	Total   int    `json:"total"`
+	Hits    int    `json:"hits"`
+	Results []pick `json:"results"`
 }
 
 type errBody struct {
