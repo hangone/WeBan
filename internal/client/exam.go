@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/hangone/WeBan/internal/config"
 	"github.com/hangone/WeBan/internal/course"
 	"github.com/hangone/WeBan/internal/jsonx"
 	"github.com/hangone/WeBan/internal/term"
@@ -21,7 +22,10 @@ import (
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
 
 func (c *Client) RunExam(examMode string, randomAnswer bool, examQuestionTime string, examSubmitMatchRate int, onlyProject map[string]any) error {
-	base, upper := parseExamTime(examQuestionTime)
+	base, upper, err := parseExamTime(examQuestionTime)
+	if err != nil {
+		return err
+	}
 	c.ExamMode = examMode
 	answers, err := c.loadAnswers(false)
 	if err != nil {
@@ -80,18 +84,87 @@ func (c *Client) RunExam(examMode string, randomAnswer bool, examQuestionTime st
 	return nil
 }
 
-func parseExamTime(spec string) (int, int) {
+func parseExamTime(spec string) (int, int, error) {
 	parts := strings.Split(spec, ",")
-	base, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if len(parts) < 1 || len(parts) > 2 {
+		return 0, 0, fmt.Errorf("exam_question_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", spec)
+	}
+	values := make([]int, len(parts))
+	for i, part := range parts {
+		text := strings.TrimSpace(part)
+		if !allDigits(text) {
+			return 0, 0, fmt.Errorf("exam_question_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", spec)
+		}
+		n, err := strconv.Atoi(text)
+		if err != nil {
+			return 0, 0, fmt.Errorf("exam_question_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", spec)
+		}
+		values[i] = n
+	}
 	upper := 0
-	var err2 error
-	if len(parts) > 1 {
-		upper, err2 = strconv.Atoi(strings.TrimSpace(parts[1]))
+	if len(values) == 2 {
+		upper = values[1]
 	}
-	if err1 != nil || err2 != nil {
-		return 3, 3
+	return values[0], upper, nil
+}
+
+type examBankQuestion struct {
+	question map[string]any
+	ids      []string
+}
+
+func bankOptionIDs(question map[string]any, bank map[string]struct{}) ([]string, error) {
+	options, err := subscriptList(question, "optionList")
+	if err != nil {
+		return nil, err
 	}
-	return base, upper
+	var ids []string
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("'%T' object is not subscriptable", raw)
+		}
+		content, ok := opt["content"]
+		if !ok {
+			return nil, fmt.Errorf("'content'")
+		}
+		if _, hit := bank[course.CleanText(valueString(content))]; hit {
+			optID, ok := opt["id"]
+			if !ok {
+				return nil, fmt.Errorf("'id'")
+			}
+			ids = append(ids, valueString(optID))
+		}
+	}
+	return ids, nil
+}
+
+func (c *Client) clearUnsubmittedPaper(userExamPlanID, planName string) {
+	before, err := c.api.ExamBeforePaper(userExamPlanID)
+	if err != nil {
+		c.log.Warningf("%s 清除未提交试卷失败：%s", planName, err.Error())
+		return
+	}
+	existed := false
+	if data, ok := before["data"].(map[string]any); ok {
+		existed = config.AsBool(data["isExistedNotSubmit"])
+	}
+	if !existed {
+		existed = config.AsBool(before["isExistedNotSubmit"])
+	}
+	if !existed {
+		return
+	}
+	res, err := c.api.ExamPreparePaper(userExamPlanID)
+	if err != nil {
+		c.log.Warningf("%s 清除未提交试卷失败：%s", planName, err.Error())
+		return
+	}
+	if !jsonx.CodeOK(res, true) {
+		c.log.Warningf("%s 清除未提交试卷失败：%s", planName, dump(res))
+		return
+	}
+	c.log.Infof("%s 已清除未提交的考试记录", planName)
 }
 
 func (c *Client) oneExam(plan map[string]any, projectName string, base, upper int, randomAnswer bool, examMode string, matchRateLimit int, answers answerBank) error {
@@ -215,7 +288,8 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 			return err
 		}
 	}
-	var have, miss []map[string]any
+	var have []examBankQuestion
+	var miss []map[string]any
 	for _, raw := range questions {
 		q, ok := raw.(map[string]any)
 		if !ok {
@@ -225,11 +299,18 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 		if !ok {
 			return fmt.Errorf("'title'")
 		}
-		if _, ok := answers[course.CleanText(valueString(title))]; ok {
-			have = append(have, q)
-		} else {
-			miss = append(miss, q)
+		var ids []string
+		if bank, found := answers[course.CleanText(valueString(title))]; found {
+			ids, err = bankOptionIDs(q, bank)
+			if err != nil {
+				return err
+			}
 		}
+		if len(ids) > 0 {
+			have = append(have, examBankQuestion{question: q, ids: ids})
+			continue
+		}
+		miss = append(miss, q)
 	}
 	matchRate := 0.0
 	if len(questions) > 0 {
@@ -242,6 +323,7 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 	}
 	if matchRate < float64(matchRateLimit) && !randomAnswer {
 		c.log.Errorf("题库匹配率 %.1f%% 低于阈值 %d%%，且 random_answer=false，放弃交卷", matchRate, matchRateLimit)
+		c.clearUnsubmittedPaper(userExamPlanID, planName)
 		return nil
 	}
 	for i, question := range miss {
@@ -364,6 +446,9 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 		if !ok {
 			return fmt.Errorf("'id'")
 		}
+		if len(ids) == 0 {
+			return fmt.Errorf("题目未选择任何选项，无法保存空答案")
+		}
 		c.log.Info("正在提交当前答案")
 		okRec, err := c.recordAnswer(userExamPlanID, valueString(qid), useTime, ids, valueString(examPlanID))
 		if err != nil {
@@ -376,7 +461,8 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 	if len(have) > 0 {
 		c.log.Infof("开始答题库中的题目，共 %d 道题目", len(have))
 	}
-	for i, question := range have {
+	for i, item := range have {
+		question := item.question
 		c.log.Infof("[%d/%d] 题目在题库中，开始答题", i+1, len(have))
 		typeLabel, ok := question["typeLabel"]
 		if !ok {
@@ -387,29 +473,7 @@ func (c *Client) oneExam(plan map[string]any, projectName string, base, upper in
 			return fmt.Errorf("'title'")
 		}
 		c.log.Infof("题目类型：%s，题目标题：%s", valueString(typeLabel), valueString(title))
-		bank := answers[course.CleanText(valueString(title))]
-		options, err := subscriptList(question, "optionList")
-		if err != nil {
-			return err
-		}
-		var ids []string
-		for _, raw := range options {
-			opt, ok := raw.(map[string]any)
-			if !ok {
-				return fmt.Errorf("'%T' object is not subscriptable", raw)
-			}
-			content, ok := opt["content"]
-			if !ok {
-				return fmt.Errorf("'content'")
-			}
-			if _, hit := bank[course.CleanText(valueString(content))]; hit {
-				optID, ok := opt["id"]
-				if !ok {
-					return fmt.Errorf("'id'")
-				}
-				ids = append(ids, valueString(optID))
-			}
-		}
+		ids := item.ids
 		roll, err := randUpTo(upper)
 		if err != nil {
 			return err
@@ -562,7 +626,26 @@ func runePrefix(s string, n int) string {
 }
 
 func aiOn(cfg map[string]any) bool {
-	return len(cfg) > 0 && hasValue(cfg["enable"])
+	if len(cfg) == 0 {
+		return false
+	}
+	v, ok := cfg["enable"]
+	if !ok {
+		return false
+	}
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "1", "true", "yes":
+			return true
+		default:
+			return false
+		}
+	default:
+		return hasValue(v)
+	}
 }
 
 func (c *Client) aiSearch(question map[string]any) ([]string, error) {
@@ -674,9 +757,6 @@ func (c *Client) postAI(endpoint, apiKey string, body []byte, timeout int) (stri
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-	if tok := jsonx.String(c.api.User["token"]); tok != "" {
-		req.Header.Set("X-Token", tok)
-	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err

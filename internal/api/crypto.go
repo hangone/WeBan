@@ -27,7 +27,11 @@ func timestamp(intLen, fracLen int) string {
 	if fracLen == 0 {
 		return head
 	}
-	return head + "." + cut(t, intLen, intLen+fracLen)
+	frac := strings.TrimRight(cut(t, intLen, intLen+fracLen), "0")
+	if frac == "" {
+		return head
+	}
+	return head + "." + frac
 }
 
 func cut(s string, i, j int) string {
@@ -91,7 +95,10 @@ func encryptApinext(plain []byte) string {
 func signSHA1(secret string, fields []kv) string {
 	m := make(map[string]string, len(fields))
 	for _, f := range fields {
-		m[f.k] = formScalar(f.v)
+		if !signIncluded(f.v) {
+			continue
+		}
+		m[f.k] = jsScalar(f.v)
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -105,8 +112,84 @@ func signSHA1(secret string, fields []kv) string {
 		b.WriteString(m[k])
 	}
 	b.WriteString(secret)
-	sum := sha1.Sum([]byte(b.String()))
+	sum := sha1.Sum(utf16to8(b.String()))
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// signIncluded 对齐官方 createSign 的 params[key] || params[key] === 0 过滤规则。
+func signIncluded(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return t
+	case string:
+		return t != ""
+	case float64:
+		return !math.IsNaN(t)
+	case int, int64:
+		return true
+	default:
+		return true
+	}
+}
+
+// jsScalar 按 JavaScript 字符串化规则输出签名字段值。
+func jsScalar(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case bool:
+		if t {
+			return "true"
+		}
+		return "false"
+	case int:
+		return strconv.Itoa(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case float64:
+		if math.IsNaN(t) {
+			return "NaN"
+		}
+		if math.IsInf(t, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(t, -1) {
+			return "-Infinity"
+		}
+		if t == math.Trunc(t) && t <= float64(math.MaxInt64) && t >= float64(math.MinInt64) {
+			return strconv.FormatInt(int64(t), 10)
+		}
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	default:
+		return formScalar(v)
+	}
+}
+
+// utf16to8 复刻官方脚本的 UTF-16 编码转换行为。
+func utf16to8(s string) []byte {
+	out := make([]byte, 0, len(s))
+	appendUnit := func(c uint16) {
+		switch {
+		case c >= 0x0001 && c <= 0x007f:
+			out = append(out, byte(c))
+		case c > 0x07ff:
+			out = append(out, byte(0xe0|((c>>12)&0x0f)), byte(0x80|((c>>6)&0x3f)), byte(0x80|(c&0x3f)))
+		default:
+			out = append(out, byte(0xc0|((c>>6)&0x1f)), byte(0x80|(c&0x3f)))
+		}
+	}
+	for _, r := range s {
+		if r <= 0xffff {
+			appendUnit(uint16(r))
+			continue
+		}
+		r -= 0x10000
+		appendUnit(uint16(0xd800 + ((r >> 10) & 0x3ff)))
+		appendUnit(uint16(0xdc00 + (r & 0x3ff)))
+	}
+	return out
 }
 
 func newUUID() string {
@@ -204,9 +287,9 @@ func formScalar(v any) string {
 		return t
 	case bool:
 		if t {
-			return "True"
+			return "true"
 		}
-		return "False"
+		return "false"
 	case int:
 		return strconv.Itoa(t)
 	case int64:

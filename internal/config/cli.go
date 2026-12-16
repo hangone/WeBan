@@ -95,7 +95,7 @@ options:
   --username USER       单账号用户名（配合 --tenant-name，免配置文件，可配合环境变量 WB_USERNAME）
   --password PASS       单账号密码（默认同用户名，可配合环境变量 WB_PASSWORD）
   --study-time SEC      每门课学习时长 "基础,随机上限"（秒），如 "20,5"（覆盖配置文件）
-  --video-speed N       视频课程倍速：0=不按视频时长等待，1=按原时长，2=半速（覆盖配置文件）
+  --video-speed N       视频课程倍速：0=不按视频时长等待，1=按原时长，2=2 倍速（覆盖配置文件）
   --exam-question-time SEC
                         每道考试题答题等待时长 "基础,随机上限"（秒），如 "3,3"（覆盖配置文件）
   --exam-submit-match-rate N

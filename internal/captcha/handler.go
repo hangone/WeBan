@@ -393,12 +393,11 @@ func (h *Handler) ensureSDK(s *session) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			break
+			h.warning("腾讯验证码 SDK 加载超时")
+			return errors.New("腾讯验证码 SDK 加载超时")
 		}
 		time.Sleep(pollInterval)
 	}
-	h.warning("腾讯验证码 SDK 加载超时")
-	return nil
 }
 
 func (h *Handler) runCaptcha(s *session, appID string, timeout time.Duration) (string, string, error) {
@@ -422,6 +421,14 @@ func (h *Handler) waitCaptcha(s *session, timeout time.Duration) (string, string
 			return "", "", err
 		}
 		if len(raw) == 0 || string(raw) == "null" {
+			time.Sleep(pollInterval)
+			continue
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			if strings.HasPrefix(text, "ERROR:") {
+				return "", "", fmt.Errorf("验证码初始化失败: %s", strings.TrimSpace(strings.TrimPrefix(text, "ERROR:")))
+			}
 			time.Sleep(pollInterval)
 			continue
 		}

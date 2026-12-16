@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,9 +24,12 @@ import (
 )
 
 const (
-	maxBodyBytes = 8 * 1024
-	usageBrief   = "usage: server [-h] [--host HOST] [--port PORT] [--token TOKEN]\n              [--rate-limit RATE_LIMIT]\n"
-	helpText     = usageBrief + "\nWeBan 验证码识别服务\n\noptions:\n  -h, --help            show this help message and exit\n  --host HOST\n  --port PORT\n  --token TOKEN         Bearer token；对外监听时必填（也可用 WB_TOKEN）\n  --rate-limit RATE_LIMIT\n                        每个 IP 每分钟最大请求数，0 表示不限\n"
+	maxBodyBytes      = 8 * 1024
+	maxQueryBodyBytes = 64 * 1024
+	maxMatchBodyBytes = 1 << 20
+	maxTextBodyBytes  = maxImageBytes*2 + 4*1024
+	usageBrief        = "usage: server [-h] [--host HOST] [--port PORT] [--token TOKEN]\n              [--rate-limit RATE_LIMIT]\n"
+	helpText          = usageBrief + "\nWeBan 验证码识别服务\n\noptions:\n  -h, --help            show this help message and exit\n  --host HOST\n  --port PORT\n  --token TOKEN         Bearer token；对外监听时必填（也可用 WB_TOKEN）\n  --rate-limit RATE_LIMIT\n                        每个 IP 每分钟最大请求数，0 表示不限\n"
 )
 
 type statusError struct {
@@ -287,9 +291,10 @@ func argErr(format string, args ...any) int {
 }
 
 type limiter struct {
-	perMin int
-	mu     sync.Mutex
-	hits   map[string][]time.Time
+	perMin    int
+	mu        sync.Mutex
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
 func (l *limiter) allow(key string) bool {
@@ -301,6 +306,14 @@ func (l *limiter) allow(key string) bool {
 	defer l.mu.Unlock()
 	if l.hits == nil {
 		l.hits = map[string][]time.Time{}
+	}
+	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= time.Minute {
+		for k, times := range l.hits {
+			if len(times) == 0 || now.Sub(times[len(times)-1]) >= time.Minute {
+				delete(l.hits, k)
+			}
+		}
+		l.lastSweep = now
 	}
 	old := l.hits[key]
 	window := make([]time.Time, 0, len(old)+1)
@@ -343,6 +356,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/health":
 			writeJSON(w, 200, healthBody())
 		case "/answer/stats":
+			if !h.authorized(r) {
+				writeErr(w, 401, "鉴权失败")
+				return
+			}
 			n := bank.load(false)
 			writeJSON(w, 200, statsBody(n))
 		default:
@@ -378,7 +395,7 @@ func statsBody(n int) map[string]any {
 		*b = append(*b, `{"ok":true,"count":`...)
 		*b = strconv.AppendInt(*b, int64(n), 10)
 		*b = append(*b, `,"file":`...)
-		*b = appendJSON(*b, paths.BundleAnswerPath)
+		*b = appendJSON(*b, filepath.Base(paths.BundleAnswerPath))
 		*b = append(*b, `,"error":`...)
 		*b = appendJSON(*b, bank.errorText())
 		*b = append(*b, '}')
@@ -400,13 +417,20 @@ func ordered(build func(*[]byte)) map[string]any {
 	return map[string]any{"__raw": rawMsg{b}}
 }
 
+func (h *handler) authorized(r *http.Request) bool {
+	if h.token == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+h.token)) == 1
+}
+
 func (h *handler) allow(w http.ResponseWriter, r *http.Request) bool {
-	if !h.lim.allow(clientIP(r)) {
-		writeErr(w, 429, "请求过于频繁")
+	if !h.authorized(r) {
+		writeErr(w, 401, "鉴权失败")
 		return false
 	}
-	if h.token != "" && r.Header.Get("Authorization") != "Bearer "+h.token {
-		writeErr(w, 401, "鉴权失败")
+	if !h.lim.allow(clientIP(r)) {
+		writeErr(w, 429, "请求过于频繁")
 		return false
 	}
 	return true
@@ -425,8 +449,13 @@ func clientIP(r *http.Request) string {
 
 func (h *handler) post(w http.ResponseWriter, r *http.Request, path string) {
 	limit := maxBodyBytes
-	if path == "/captcha/text" {
-		limit = 2 << 20
+	switch path {
+	case "/captcha/text":
+		limit = maxTextBodyBytes
+	case "/answer/match":
+		limit = maxMatchBodyBytes
+	case "/answer/query":
+		limit = maxQueryBodyBytes
 	}
 	body, err := readBody(r, limit)
 	if err != nil {
@@ -471,7 +500,11 @@ func writeStatus(w http.ResponseWriter, err error) {
 func readBody(r *http.Request, limit int) (map[string]any, error) {
 	length := r.Header.Get("Content-Length")
 	if length == "" {
-		length = "0"
+		if r.ContentLength > 0 {
+			length = strconv.FormatInt(r.ContentLength, 10)
+		} else {
+			length = "0"
+		}
 	}
 	if !digitsOnly(length) {
 		return nil, httpErr("Content-Length 非法", 400)

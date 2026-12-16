@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhtml "html"
 	"net"
 	"net/url"
 	"regexp"
@@ -65,7 +66,24 @@ var (
 	videoSrcRe         = regexp.MustCompile(`<video\b[^>]*\bsrc=["']([^"']+)["']`)
 	mediaSrcRe         = regexp.MustCompile(`<(?:video|source)\b[^>]*\bsrc=["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']`)
 	scriptMediaRe      = regexp.MustCompile(`["']([^"'\s<>]+\.(?:mp4|m3u8)(?:\?[^"'\s<>]*)?)["']`)
+	finishWxCallRe     = regexp.MustCompile(`\bfinishWxCourse\s*\(\s*\)`)
+	finishWxDeclRe     = regexp.MustCompile(`\bfunction\s+finishWxCourse\s*\([^)]*\)\s*\{|\bfinishWxCourse\s*=\s*function\s*\([^)]*\)\s*\{`)
+	iframeTagRe        = regexp.MustCompile(`(?is)<iframe\b[^>]*>`)
+	iframeSrcRe        = regexp.MustCompile(`(?i)\bsrc\s*=\s*["']([^"']+)["']`)
+	videoIframeRe      = regexp.MustCompile(`(?i)\bvideo_iframe\b|/video/videoPlayer\.html`)
+	documentContentRe  = regexp.MustCompile(`(?i)<(?:article|h[1-6]|p)\b|class=["'][^"']*\b(?:page-container|article-scroll-container)\b|id=["']backBtn["']|class=["'][^"']*\bback(?:-list|-btn)?\b`)
+	backControlRe      = regexp.MustCompile(`(?i)class=["'][^"']*\bback(?:-list|-btn)?\b|id=["']backBtn["']`)
 )
+
+var publicScriptNames = map[string]struct{}{
+	"wx.js":                  {},
+	"sdk.js":                 {},
+	"videoPageWx.js":         {},
+	"video-play-loader.js":   {},
+	"video-play-unlodaer.js": {},
+	"animate-canvas.js":      {},
+	"animate.public.js":      {},
+}
 
 func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 	info := itemInfo{nonstr: map[int]string{}}
@@ -92,15 +110,17 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 	parts := []string{strings.Join(inlines, "\n")}
 	coursePath := pathDir(urlPath(htmlURL))
 	for _, scriptURL := range scriptURLs {
-		if strings.HasPrefix(urlPath(scriptURL), coursePath) {
-			body, err := course.FetchText(fetcher{c.api}, scriptURL, htmlURL)
-			if err != nil {
-				return itemInfo{}, wrapParseErr(err)
-			}
-			parts = append(parts, body)
+		if !shouldLoadScript(scriptURL, coursePath) {
+			continue
 		}
+		body, err := course.FetchText(fetcher{c.api}, scriptURL, htmlURL)
+		if err != nil {
+			return itemInfo{}, wrapParseErr(err)
+		}
+		parts = append(parts, body)
 	}
 	script := course.StripJSComments(strings.Join(parts, "\n"))
+	timingScript := finishWxDeclRe.ReplaceAllString(script, "")
 	html, err = course.ExpandCoursePages(html, script)
 	if err != nil {
 		return itemInfo{}, wrapParseErr(err)
@@ -108,10 +128,10 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 	info.hasExam = course.CheckExam(script)
 	info.loadsQuestions = getQuestionsRe.MatchString(script)
 	yes, no := true, false
-	info.completion = timingFrom(course.CompletionTiming(script, nil))
-	info.completionWith = timingFrom(course.CompletionTiming(script, &yes))
-	info.completionWithout = timingFrom(course.CompletionTiming(script, &no))
-	info.hasCompletion = true
+	info.completion = timingFrom(course.CompletionTiming(timingScript, nil))
+	info.completionWith = timingFrom(course.CompletionTiming(timingScript, &yes))
+	info.completionWithout = timingFrom(course.CompletionTiming(timingScript, &no))
+	info.hasCompletion = finishWxCallRe.MatchString(timingScript)
 	info.nonstr = course.ExtractMap(script)
 	per, after, err := course.QuestionTraceFlow(html, script)
 	if err != nil {
@@ -154,6 +174,11 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 	for _, m := range scriptMediaRe.FindAllStringSubmatch(script, -1) {
 		videoURLs = append(videoURLs, joinURL(htmlURL, m[1]))
 	}
+	if v := queryFold(courseURL, "videoURL"); v != "" {
+		videoURLs = append(videoURLs, joinURL(htmlURL, v))
+	}
+	iframeVideos, iframeFound := extractIframeVideos(html, htmlURL)
+	videoURLs = append(videoURLs, iframeVideos...)
 	var groups []string
 	mirrors := map[string][]string{}
 	for _, videoURL := range videoURLs {
@@ -174,9 +199,11 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 		}
 		mirrors[name] = append(mirrors[name], videoURL)
 	}
+	if len(groups) > 0 || iframeFound || videoTagRe.MatchString(html) {
+		info.hasVideo = true
+	}
 	var durations []float64
 	for _, name := range groups {
-		info.hasVideo = true
 		videoDuration := 0.0
 		for _, mirrorURL := range mirrors[name] {
 			videoDuration = course.FetchVideoDuration(fetcher{c.api}, mirrorURL)
@@ -228,17 +255,22 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 }
 
 func singlePageCourseKind(html, script string, nav int, hasVideo bool) string {
-	switch {
-	case nav > 1 || hasVideo || videoTagRe.MatchString(html):
+	if hasVideo || videoTagRe.MatchString(html) || hasVideoIframe(html) {
 		return ""
+	}
+	if isInlineQuestionCourse(html, script, nav) {
+		return "内联选择题"
+	}
+	if nav > 1 {
+		return ""
+	}
+	switch {
 	case isArticleScrollCourse(html, script, nav):
 		return "单页图文"
 	case isSinglePageDocument(html, script, nav, hasVideo):
 		return "单页文档"
 	case isCanvasAnimation(html, script, nav):
 		return "Canvas 动画"
-	case isInlineQuestionCourse(html, script, nav):
-		return "内联选择题"
 	default:
 		return ""
 	}
@@ -248,29 +280,30 @@ func isArticleScrollCourse(html, script string, nav int) bool {
 	return nav <= 1 &&
 		strings.Contains(html, "article-scroll-container") &&
 		strings.Contains(html, "btn-next-end") &&
-		strings.Contains(script, "finishWxCourse")
+		hasFinishCall(script)
 }
 
 func isSinglePageDocument(html, script string, nav int, hasVideo bool) bool {
 	return nav <= 1 &&
 		!hasVideo &&
 		!videoTagRe.MatchString(html) &&
+		!hasVideoIframe(html) &&
 		!canvasTagRe.MatchString(html) &&
 		!hasInlineQuestionMarkers(html, script) &&
-		strings.Contains(script, "finishWxCourse")
+		hasDocumentBody(html) &&
+		hasFinishCall(script)
 }
 
 func isCanvasAnimation(html, script string, nav int) bool {
 	return nav <= 1 &&
 		canvasTagRe.MatchString(html) &&
-		(strings.Contains(script, "createjs.Ticker") || strings.Contains(script, "easeljs")) &&
-		strings.Contains(script, "finishWxCourse")
+		(strings.Contains(script, "createjs.Ticker") || strings.Contains(script, "createjs.Stage") || strings.Contains(script, "easeljs")) &&
+		hasFinishCall(script)
 }
 
-func isInlineQuestionCourse(html, script string, nav int) bool {
-	return nav <= 1 &&
-		hasInlineQuestionMarkers(html, script) &&
-		strings.Contains(script, "finishWxCourse")
+func isInlineQuestionCourse(html, script string, _ int) bool {
+	return hasInlineQuestionMarkers(html, script) &&
+		hasFinishCall(script)
 }
 
 func hasInlineQuestionMarkers(html, script string) bool {
@@ -282,20 +315,93 @@ func hasInlineQuestionMarkers(html, script string) bool {
 	return false
 }
 
+func hasDocumentBody(html string) bool {
+	return documentContentRe.MatchString(html) || backControlRe.MatchString(html)
+}
+
+func hasFinishCall(script string) bool {
+	return finishWxCallRe.MatchString(finishWxDeclRe.ReplaceAllString(script, ""))
+}
+
+func hasVideoIframe(html string) bool {
+	for _, tag := range iframeTagRe.FindAllString(html, -1) {
+		if videoIframeRe.MatchString(tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractIframeVideos(html, htmlURL string) ([]string, bool) {
+	var videos []string
+	found := false
+	for _, tag := range iframeTagRe.FindAllString(html, -1) {
+		if !videoIframeRe.MatchString(tag) {
+			continue
+		}
+		found = true
+		m := iframeSrcRe.FindStringSubmatch(tag)
+		if m == nil {
+			continue
+		}
+		iframeURL := joinURL(htmlURL, stdhtml.UnescapeString(m[1]))
+		videoURL := queryFold(iframeURL, "videoURL")
+		if videoURL == "" {
+			continue
+		}
+		videos = append(videos, joinURL(iframeURL, videoURL))
+	}
+	return videos, found
+}
+
+func shouldLoadScript(scriptURL, coursePath string) bool {
+	p := urlPath(scriptURL)
+	u, err := url.Parse(scriptURL)
+	if err != nil || !isMycourseHost(u.Hostname()) {
+		return false
+	}
+	if strings.HasPrefix(p, coursePath) {
+		return true
+	}
+	if !strings.HasPrefix(p, "/js/") {
+		return false
+	}
+	_, ok := publicScriptNames[urlBase(p)]
+	return ok
+}
+
+func urlBase(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+func queryFold(rawURL, name string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	for k, vs := range u.Query() {
+		if strings.EqualFold(k, name) && len(vs) > 0 {
+			return vs[len(vs)-1]
+		}
+	}
+	return ""
+}
+
 func timingFrom(finishFirst bool, delay float64, ok bool) timingChoice {
 	return timingChoice{finishFirst: finishFirst, delay: delay, ok: ok}
 }
 
 func courseHTMLURL(courseCode, courseURL string) string {
-	path := ""
 	if courseURL != "" {
-		path = urlPath(courseURL)
-	}
-	if courseURL != "" && strings.Contains(path, "/course/") {
 		if i := strings.Index(courseURL, "#"); i >= 0 {
-			return courseURL[:i]
+			courseURL = courseURL[:i]
 		}
-		return courseURL
+		if courseCodeFrom(courseURL) != "" {
+			return courseURL
+		}
 	}
 	return "https://mcwk.mycourse.cn/course/" + courseCode + "/" + courseCode + ".html"
 }
@@ -395,7 +501,7 @@ func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, non
 		if err != nil {
 			return err
 		}
-		if resp == nil || !hasValue(resp["success"]) {
+		if !apinextResponseOK(resp) {
 			return fmt.Errorf("apinext [%s] 返回失败，跳过本门课程", label)
 		}
 		c.log.Infof("apinext [%s] finish=%d 已发送", label, finishN)
@@ -427,6 +533,21 @@ func (c *Client) handleApinext(userCourseID, courseID, userProjectID string, non
 		return "", err
 	}
 	return uniqueNo, nil
+}
+
+func apinextResponseOK(resp map[string]any) bool {
+	if resp == nil {
+		return false
+	}
+	if v, ok := resp["success"]; ok && !jsonx.Bool(v) {
+		return false
+	}
+	if v, ok := resp["code"]; ok && v != nil {
+		if !jsonx.CodeOK(map[string]any{"code": v}, true) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) answerQuestion(question map[string]any, answers answerBank, courseID string, save func(string, string, string, string) (map[string]any, error), source string) (bool, error) {

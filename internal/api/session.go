@@ -26,15 +26,19 @@ import (
 const (
 	baseURL             = "https://weiban.mycourse.cn"
 	chromeUA            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-	defaultTimeout      = 15 * time.Second
+	defaultTimeout      = 30 * time.Second
 	dialTimeout         = 9050 * time.Millisecond
 	transportRetryLimit = 3
 	transportRetryDelay = time.Second
 	mainOrigin          = "https://weiban.mycourse.cn"
 	mainReferer         = "https://weiban.mycourse.cn/"
-	mainCT              = "application/x-www-form-urlencoded;charset=UTF-8"
-	formCT              = "application/x-www-form-urlencoded"
+	mainCT              = "application/x-www-form-urlencoded;charset=utf8"
+	formCT              = "application/x-www-form-urlencoded; charset=UTF-8"
 	formCTSpace         = "application/x-www-form-urlencoded; charset=UTF-8"
+
+	loginExpiredMessage  = "登录已失效，请按原方式重新登录"
+	multiLoginMessage    = "系统检测到您的账号在多个设备上尝试同时登录，为了保障您的账号和数据安全，请勿在多台设备上同时登录，感谢您的理解和配合！"
+	accountLockedMessage = "系统检测到你的学习行为异常，账号将暂停学习1小时，账号锁定1小时后请按原方式重新进入平台"
 
 	mcwkOrigin  = "https://mcwk.mycourse.cn"
 	mcwkReferer = "https://mcwk.mycourse.cn/"
@@ -87,7 +91,7 @@ func (a *API) SetTenantCode(code string) { a.TenantCode = code }
 
 func (a *API) GetTimestamp(intLen, fracLen int) string { return timestamp(intLen, fracLen) }
 
-// GetRaw 在会话默认头上覆盖 header，再删除 drop。query 附加到 URL。timeout<=0 用 15s。不检查业务状态码。
+// GetRaw 在会话默认头上覆盖 header，再删除 drop。query 附加到 URL。timeout<=0 用 30s。不检查业务状态码。
 func (a *API) GetRaw(rawURL string, query url.Values, header map[string]string, drop []string, timeout time.Duration) (int, []byte, error) {
 	return a.roundTrip(&call{
 		method:   http.MethodGet,
@@ -399,17 +403,26 @@ func (a *API) postDecode(c *call) (map[string]any, error) {
 }
 
 func (a *API) postPharos(endpoint string, data []kv, intLen, fracLen int) (map[string]any, error) {
+	return a.postPharosOpt(endpoint, data, intLen, fracLen, false)
+}
+
+func (a *API) postPharosRead(endpoint string, data []kv, intLen, fracLen int) (map[string]any, error) {
+	return a.postPharosOpt(endpoint, data, intLen, fracLen, true)
+}
+
+func (a *API) postPharosOpt(endpoint string, data []kv, intLen, fracLen int, retry bool) (map[string]any, error) {
 	bodyFields := a.withTenant(data)
 	q := []kv{{"timestamp", timestamp(intLen, fracLen)}}
 	return a.postDecode(&call{
-		method:    http.MethodPost,
-		url:       baseURL + endpoint,
-		query:     q,
-		body:      []byte(encodeForm(bodyFields)),
-		header:    mainHeaders(),
-		logQuery:  true,
-		logData:   bodyFields,
-		logDataOn: true,
+		method:         http.MethodPost,
+		url:            baseURL + endpoint,
+		query:          q,
+		body:           []byte(encodeForm(bodyFields)),
+		header:         mainHeaders(),
+		retryTransport: retry,
+		logQuery:       true,
+		logData:        bodyFields,
+		logDataOn:      true,
 	})
 }
 
@@ -430,8 +443,8 @@ func decodeAPI(status int, body []byte) (map[string]any, error) {
 	if err := checkHTTP(status, body); err != nil {
 		return nil, err
 	}
-	var v any
-	if err := json.Unmarshal(body, &v); err != nil {
+	v, err := decodeJSONBody(body)
+	if err != nil {
 		return nil, errors.New("接口响应不是有效的 JSON，已停止当前账号")
 	}
 	return checkAccount(v)
@@ -441,8 +454,8 @@ func decodeFinish(status int, body []byte) (map[string]any, error) {
 	if err := checkHTTP(status, body); err != nil {
 		return nil, err
 	}
-	var v any
-	if err := json.Unmarshal(body, &v); err != nil {
+	v, err := decodeJSONBody(body)
+	if err != nil {
 		text := string(body)
 		s := strings.Index(text, "(")
 		e := strings.LastIndex(text, ")")
@@ -453,11 +466,29 @@ func decodeFinish(status int, body []byte) (map[string]any, error) {
 				text = ""
 			}
 		}
-		if err := json.Unmarshal([]byte(text), &v); err != nil {
+		v, err = decodeJSONBody([]byte(text))
+		if err != nil {
 			return nil, errors.New("完课接口响应不是有效的 JSON/JSONP，已停止当前账号")
 		}
 	}
 	return checkAccount(v)
+}
+
+func decodeJSONBody(body []byte) (any, error) {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return nil, err
+	}
+	if s, ok := v.(string); ok {
+		text := strings.TrimSpace(s)
+		if text != "" {
+			var inner any
+			if err := json.Unmarshal([]byte(text), &inner); err == nil {
+				v = inner
+			}
+		}
+	}
+	return v, nil
 }
 
 func checkHTTP(status int, body []byte) error {
@@ -465,19 +496,15 @@ func checkHTTP(status int, body []byte) error {
 	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
 	locked := strings.Contains(text, "Account locked")
 	if status == 701 || (strings.HasPrefix(trimmed, "<") && locked) {
-		msg := fmt.Sprintf("HTTP %d", status)
-		if locked {
-			msg += ": Account locked"
-		}
-		return &errs.AccountBlocked{Message: msg}
+		return &errs.AccountBlocked{Message: accountLockedMessage}
 	}
 	switch status {
 	case 403:
-		return &errs.AccountBlocked{Message: "Token 无效，不允许同时登录，请重新登录"}
+		return &errs.AccountBlocked{Message: multiLoginMessage}
 	case 401, 463:
-		return &errs.AccountBlocked{Message: "登录已失效，请按原方式重新登录"}
+		return &errs.AccountBlocked{Message: loginExpiredMessage}
 	}
-	if status != 200 {
+	if status < 200 || status >= 300 {
 		return fmt.Errorf("接口请求失败（HTTP %d），已停止当前账号", status)
 	}
 	return nil
@@ -501,7 +528,7 @@ func checkAccount(v any) (map[string]any, error) {
 		msg := fieldString(p, "msg")
 		message := fieldString(p, "message")
 		if detail == "-105" {
-			return nil, &errs.AccountBlocked{Message: "登录已失效，请按原方式重新登录"}
+			return nil, &errs.AccountBlocked{Message: loginExpiredMessage}
 		}
 		hit := detail == "701" || detail == "10018"
 		if !hit {
@@ -531,6 +558,9 @@ func fieldString(p map[string]any, key string) string {
 }
 
 func accountMessage(p map[string]any, detail string) string {
+	if detail == "701" {
+		return accountLockedMessage
+	}
 	if v, ok := p["msg"]; ok && isTruthy(v) {
 		if s, ok := v.(string); ok {
 			return s

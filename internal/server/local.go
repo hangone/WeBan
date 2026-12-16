@@ -36,7 +36,10 @@ func StartLocal(opts LocalOptions) (url string, started bool, err error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		base := "http://" + addr
-		if webanAt(base) {
+		if exists, authorized := webanAt(base, strings.TrimSpace(opts.Token)); exists {
+			if !authorized {
+				return "", false, fmt.Errorf("验证码服务端口 %s 已被其他 WeBan 服务占用，但鉴权 Token 不一致", addr)
+			}
 			return base, false, nil
 		}
 		return "", false, fmt.Errorf("验证码服务端口 %s 已被其他程序占用: %v", addr, err)
@@ -54,21 +57,36 @@ func StartLocal(opts LocalOptions) (url string, started bool, err error) {
 	return "http://" + addr, true, nil
 }
 
-func webanAt(base string) bool {
+func webanAt(base, token string) (exists bool, authorized bool) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(base + "/health")
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false
+		return false, false
 	}
 	var body struct {
 		Service string `json:"service"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&body) != nil {
-		return false
+		return false, false
 	}
-	return body.Service == "weban-server"
+	if body.Service != "weban-server" {
+		return false, false
+	}
+	req, err := http.NewRequest(http.MethodGet, base+"/answer/stats", nil)
+	if err != nil {
+		return true, false
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	statsResp, err := client.Do(req)
+	if err != nil {
+		return true, false
+	}
+	defer statsResp.Body.Close()
+	return true, statsResp.StatusCode == http.StatusOK
 }

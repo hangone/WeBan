@@ -630,8 +630,11 @@ func codeIs0Default(m map[string]any, missing string) bool {
 }
 
 func detailIs(m map[string]any, want string) bool {
-	s, ok := m["detailCode"].(string)
-	return ok && s == want
+	v, ok := m["detailCode"]
+	if !ok || v == nil {
+		return false
+	}
+	return valueString(v) == want
 }
 
 func hasValue(v any) bool {
@@ -665,6 +668,8 @@ func equalsOne(v any) bool {
 		return t == 1
 	case int64:
 		return t == 1
+	case string:
+		return t == "1"
 	case bool:
 		return t
 	default:
@@ -704,11 +709,7 @@ func asFloat(v any) (float64, bool) {
 func isCorrect1(v any) bool { return equalsOne(v) }
 
 func isRightOK(v any) bool {
-	if equalsOne(v) {
-		return true
-	}
-	s, ok := v.(string)
-	return ok && s == "1"
+	return equalsOne(v)
 }
 
 func valueString(v any) string {
