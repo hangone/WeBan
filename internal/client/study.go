@@ -496,7 +496,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 	}
 	var finishStep *int
 	questionTrace, afterTrace := info.questionTrace, info.afterTrace
-	if steps.ok {
+	if !info.singlePageStudy && steps.ok {
 		totalStep = steps.middle
 		fs := steps.finish
 		finishStep = &fs
@@ -508,6 +508,9 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 		}
 		totalSource = "题目响应路径"
 		c.log.Infof("按题目响应选择翻页路径：中间步骤 %d，完成 step=%d", totalStep, *finishStep)
+	}
+	if !usesApinext && !info.singlePageStudy && !info.hasVideo && totalStep == 0 {
+		c.log.Info("未识别到课程步骤结构，按学习时长等待后尝试完课")
 	}
 
 	traceEnabled := (usesApinext || c.jupiterFallback) && firstIs(query, "weiban", "weiban")
@@ -528,7 +531,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 	} else if info.completionWithout.ok {
 		timing = info.completionWithout
 	}
-	if traceEnabled && info.hasCompletion && !timing.ok {
+	if traceEnabled && !info.singlePageStudy && info.hasCompletion && !timing.ok {
 		return false, fmt.Errorf("课程完课顺序未能完整解析，跳过本门课程")
 	}
 	examQuestions := jsonx.Slice(questions["examQuestionList"])
@@ -595,7 +598,11 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 	if err != nil {
 		return false, err
 	}
-	studySeconds := float64(c.studyBase + roll)
+	baseSeconds := float64(c.studyBase + roll)
+	studySeconds := studySecondsFor(info, c.studyBase, roll)
+	if studySeconds > baseSeconds {
+		c.log.Infof("按单页学习时长等待 %s", formatDuration(studySeconds))
+	}
 	videoDuration := info.videoDuration
 	if c.videoSpeed > 0 && videoDuration > 0 {
 		videoNeed := videoDuration / c.videoSpeed
@@ -881,4 +888,16 @@ func courseCodeFrom(path string) string {
 
 func strconvFormatG(v float64) string {
 	return fmt.Sprintf("%g", v)
+}
+
+const singlePageStudyFloorSeconds = 120
+
+func studySecondsFor(info itemInfo, base, roll int) float64 {
+	seconds := float64(base + roll)
+	if info.singlePageStudy && !info.usesApinext {
+		if floor := float64(singlePageStudyFloorSeconds + roll); seconds < floor {
+			seconds = floor
+		}
+	}
+	return seconds
 }

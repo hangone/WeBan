@@ -32,6 +32,7 @@ type stepChoice struct {
 
 type itemInfo struct {
 	usesApinext       bool
+	singlePageStudy   bool
 	nonstr            map[int]string
 	hasExam           bool
 	loadsQuestions    bool
@@ -57,6 +58,8 @@ var (
 	inlineScriptRe     = regexp.MustCompile(`(?s)<script\b[^>]*>(.*?)</script>`)
 	getQuestionsRe     = regexp.MustCompile(`getQuestions\s*\(`)
 	traceAfterFinishRe = regexp.MustCompile(`\$\(["']\.page-end["']\)\.hasClass\(["']page-active["']\)\?[\s\S]{0,220}?callApinext\(["']next["']\s*,\s*2`)
+	canvasTagRe        = regexp.MustCompile(`(?i)<canvas\b`)
+	videoTagRe         = regexp.MustCompile(`(?i)<video\b`)
 	videoBlockRe       = regexp.MustCompile(`(?s)<video\b[^>]*>(.*?)</video>`)
 	sourceSrcRe        = regexp.MustCompile(`<source\b[^>]*\bsrc=["']([^"']+)["']`)
 	videoSrcRe         = regexp.MustCompile(`<video\b[^>]*\bsrc=["']([^"']+)["']`)
@@ -213,11 +216,70 @@ func (c *Client) parseItemJS(courseCode, courseURL string) (itemInfo, error) {
 		}
 	}
 	nav, _ := course.CountNavPages(html)
-	if nav != 0 {
+	if kind := singlePageCourseKind(html, script, nav, info.hasVideo); kind != "" {
+		info.singlePageStudy = true
+		info.totalSource = kind
+		c.log.Infof("%s课，无翻页步骤，按单页学习时长等待", kind)
+	} else if nav != 0 {
 		info.totalStep = nav
 		info.totalSource = fmt.Sprintf("html nav=%d", nav)
 	}
 	return info, nil
+}
+
+func singlePageCourseKind(html, script string, nav int, hasVideo bool) string {
+	switch {
+	case nav > 1 || hasVideo || videoTagRe.MatchString(html):
+		return ""
+	case isArticleScrollCourse(html, script, nav):
+		return "单页图文"
+	case isSinglePageDocument(html, script, nav, hasVideo):
+		return "单页文档"
+	case isCanvasAnimation(html, script, nav):
+		return "Canvas 动画"
+	case isInlineQuestionCourse(html, script, nav):
+		return "内联选择题"
+	default:
+		return ""
+	}
+}
+
+func isArticleScrollCourse(html, script string, nav int) bool {
+	return nav <= 1 &&
+		strings.Contains(html, "article-scroll-container") &&
+		strings.Contains(html, "btn-next-end") &&
+		strings.Contains(script, "finishWxCourse")
+}
+
+func isSinglePageDocument(html, script string, nav int, hasVideo bool) bool {
+	return nav <= 1 &&
+		!hasVideo &&
+		!videoTagRe.MatchString(html) &&
+		!canvasTagRe.MatchString(html) &&
+		!hasInlineQuestionMarkers(html, script) &&
+		strings.Contains(script, "finishWxCourse")
+}
+
+func isCanvasAnimation(html, script string, nav int) bool {
+	return nav <= 1 &&
+		canvasTagRe.MatchString(html) &&
+		(strings.Contains(script, "createjs.Ticker") || strings.Contains(script, "easeljs")) &&
+		strings.Contains(script, "finishWxCourse")
+}
+
+func isInlineQuestionCourse(html, script string, nav int) bool {
+	return nav <= 1 &&
+		hasInlineQuestionMarkers(html, script) &&
+		strings.Contains(script, "finishWxCourse")
+}
+
+func hasInlineQuestionMarkers(html, script string) bool {
+	for _, marker := range []string{"page-aq", "btn-aq", "btn-at", "btn-af"} {
+		if strings.Contains(html, marker) || strings.Contains(script, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func timingFrom(finishFirst bool, delay float64, ok bool) timingChoice {
