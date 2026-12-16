@@ -759,10 +759,18 @@ func (c *Client) buildCourseURL(courseItem, task map[string]any) (string, error)
 	if v, ok := courseItem["source"]; ok {
 		source = jsonx.Int(v)
 	}
-	if source == 2 {
+	if source == 2 && !isMcwkCourseURL(raw) {
 		return raw, nil
 	}
 	return mergeCourseQuery(raw, task, courseItem, c.api.User)
+}
+
+func isMcwkCourseURL(raw string) bool {
+	parts, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return parts.Hostname() == "mcwk.mycourse.cn" && strings.HasPrefix(parts.Path, "/course/")
 }
 
 func mergeCourseQuery(raw string, task, courseItem, user map[string]any) (string, error) {

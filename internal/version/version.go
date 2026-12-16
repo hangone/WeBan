@@ -7,7 +7,7 @@ import (
 
 var BuildVersion string
 
-const Current = "4.0.2"
+const Current = "4.0.3"
 
 func Number() string {
 	if BuildVersion != "" {

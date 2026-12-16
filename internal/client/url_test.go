@@ -62,3 +62,43 @@ func TestMergeCourseQuery(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestIsMcwkCourseURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://mcwk.mycourse.cn/course/A16014/A16014.html", true},
+		{"https://mcwk.mycourse.cn/course/A16014/A16014.html?userId=u1", true},
+		{"https://mp.weixin.qq.com/s/vEOZT-jh-vgmoZzpXITNQQ", false},
+		{"https://mcwk.mycourse.cn/js/sdk.js", false},
+		{"https://open.mycourse.cn/proteus/usercourse/finish.do", false},
+		{"://bad-url", false},
+	}
+	for _, test := range cases {
+		if got := isMcwkCourseURL(test.raw); got != test.want {
+			t.Errorf("isMcwkCourseURL(%q)=%v want %v", test.raw, got, test.want)
+		}
+	}
+}
+
+func TestMergeCourseQuerySource2Mcwk(t *testing.T) {
+	raw := "https://mcwk.mycourse.cn/course/A16014/A16014.html?userCourseId=uc1&tenantCode=73000001"
+	if !isMcwkCourseURL(raw) {
+		t.Fatal("source=2 课程页应识别为 mcwk 课程页")
+	}
+	got, err := mergeCourseQuery(
+		raw,
+		map[string]any{"userProjectId": "p1", "projectType": "special"},
+		map[string]any{"resourceId": "c1", "praiseNum": "3"},
+		map[string]any{"userId": "u1", "userName": "name"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"userCourseId=uc1", "tenantCode=73000001", "weiban=weiban", "userProjectId=p1"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("%s missing %s", got, want)
+		}
+	}
+}
