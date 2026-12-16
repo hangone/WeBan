@@ -143,6 +143,14 @@ func TestCompletionTiming(t *testing.T) {
 	if !ok || first || delay != 2 {
 		t.Fatalf("arrow %v %v %v", first, delay, ok)
 	}
+	first, delay, ok = CompletionTiming("\nsetTimeout(() => finishWxCourse(), 200);\nsetTimeout(() => finishWxCourse(), 1e3);\n", nil)
+	if !ok || first || delay != 1 {
+		t.Fatalf("multi timer %v %v %v", first, delay, ok)
+	}
+	_, _, ok = CompletionTiming("\nsetTimeout(() => finishWxCourse(), 200);\nfinishWxCourse();\ncallApinext(\"next\", 1);\n", nil)
+	if ok {
+		t.Fatal("mixed timing accepted")
+	}
 }
 
 func TestDynamicCourseSteps(t *testing.T) {

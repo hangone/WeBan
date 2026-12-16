@@ -1354,6 +1354,15 @@
     const minRate = Number(opts.minMatchRate ?? 90);
     if (!randomAnswer && rate < minRate) {
       log('  匹配率 ' + rate + '% 低于设定 ' + minRate + '%，放弃交卷', 'warn');
+      try {
+        const existing = await dispatch('beforePaper', { userExamPlanId: planId });
+        if (existing && (existing.isExistedNotSubmit || existing.data?.isExistedNotSubmit)) {
+          await dispatch('preparePaper', { userExamPlanId: planId });
+          log('  已清除未提交的考试记录', 'warn');
+        }
+      } catch (e) {
+        log('  清除未提交考试记录失败：' + e.message, 'warn');
+      }
       return { score: null, matched, total: questionList.length, skipped: true };
     }
     const submitted = await dispatch('submitPaper', { userExamPlanId: planId });

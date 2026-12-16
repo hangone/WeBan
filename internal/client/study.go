@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hangone/WeBan/internal/api"
 	"github.com/hangone/WeBan/internal/course"
 	"github.com/hangone/WeBan/internal/jsonx"
 )
@@ -64,7 +65,11 @@ func (c *Client) RunProjectCycle(studyTime, studyMode, examMode string, randomAn
 }
 
 func (c *Client) RunStudy(studyTime, studyMode string, onlyProject map[string]any) error {
-	c.studyBase, c.studyUpper = parseStudyTime(studyTime)
+	base, upper, err := parseStudyTime(studyTime)
+	if err != nil {
+		return err
+	}
+	c.studyBase, c.studyUpper = base, upper
 	c.log.Infof("每门课学习时长: %s~%s", formatDuration(float64(c.studyBase)), formatDuration(float64(c.studyBase+c.studyUpper)))
 	c.studyForce = studyMode == "force"
 
@@ -198,24 +203,28 @@ func (c *Client) RunStudy(studyTime, studyMode string, onlyProject map[string]an
 	return nil
 }
 
-func parseStudyTime(studyTime string) (int, int) {
+func parseStudyTime(studyTime string) (int, int, error) {
 	parts := strings.Split(studyTime, ",")
-	base, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if len(parts) < 1 || len(parts) > 2 {
+		return 0, 0, fmt.Errorf("study_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", studyTime)
+	}
+	values := make([]int, len(parts))
+	for i, part := range parts {
+		text := strings.TrimSpace(part)
+		if !allDigits(text) {
+			return 0, 0, fmt.Errorf("study_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", studyTime)
+		}
+		n, err := strconv.Atoi(text)
+		if err != nil {
+			return 0, 0, fmt.Errorf("study_time 格式无效：需要 1 至 2 个非负整数，当前为 %q", studyTime)
+		}
+		values[i] = n
+	}
 	upper := 0
-	var err2 error
-	if len(parts) > 1 {
-		upper, err2 = strconv.Atoi(strings.TrimSpace(parts[1]))
+	if len(values) == 2 {
+		upper = values[1]
 	}
-	if err1 != nil || err2 != nil {
-		return 20, 10
-	}
-	if base < 0 {
-		base = 0
-	}
-	if upper < 0 {
-		upper = 0
-	}
-	return base, upper
+	return values[0], upper, nil
 }
 
 func (c *Client) projectMode(userProjectID string) (int, error) {
@@ -430,6 +439,17 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 		return false, err
 	}
 	c.log.Infof("%s：%s", coursePrefix, strings.SplitN(courseURL, "?", 2)[0])
+	courseKind := courseURLKind(courseURL)
+	if courseKind == courseKindExternal {
+		c.log.Warningf("%s：外部课程链接，跳过本门课程", coursePrefix)
+		return false, nil
+	}
+	if courseKind == courseKindWkzy || courseKind == courseKindVideo {
+		if _, _, ok := api.WkzyFinishParams(courseURL); !ok {
+			c.log.Warningf("%s：微课链接缺少 userid 或 jiaoxuejihuaid，跳过本门课程", coursePrefix)
+			return false, nil
+		}
+	}
 	parsed, err := url.Parse(courseURL)
 	if err != nil {
 		return false, err
@@ -437,7 +457,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 	query := parsed.Query()
 	sourceStr := course.SourceStr(query)
 	isLyra := firstDiffers(query, "weiban", "weiban") && firstIs(query, "lyra", "lyra")
-	if _, has := courseItem["userCourseId"]; !has && !isLyra {
+	if !isLyra && !hasValue(courseItem["userCourseId"]) {
 		uid := query.Get("userCourseId")
 		if uid != "" {
 			courseItem["userCourseId"] = uid
@@ -447,7 +467,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 		}
 	}
 
-	courseCode := courseCodeFrom(parsed.EscapedPath())
+	courseCode := courseCodeFrom(courseURL)
 	var info itemInfo
 	if courseCode != "" {
 		info, err = c.parseItemJS(courseCode, courseURL)
@@ -531,7 +551,7 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 	} else if info.completionWithout.ok {
 		timing = info.completionWithout
 	}
-	if traceEnabled && !info.singlePageStudy && info.hasCompletion && !timing.ok {
+	if traceEnabled && totalStep != 0 && !info.singlePageStudy && info.hasCompletion && !timing.ok {
 		return false, fmt.Errorf("课程完课顺序未能完整解析，跳过本门课程")
 	}
 	examQuestions := jsonx.Slice(questions["examQuestionList"])
@@ -703,6 +723,17 @@ func (c *Client) studyOneCourse(courseItem, task map[string]any, categoryPrefix,
 }
 
 func (c *Client) finishCourse(courseItem, task map[string]any, query url.Values, courseURL, uniqueNo string) (map[string]any, error) {
+	kind := courseURLKind(courseURL)
+	if kind == courseKindWkzy || kind == courseKindVideo {
+		res, err := c.api.FinishWkzy(courseURL)
+		if err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(jsonx.String(getOr(res, "msg", "")), "ok") {
+			return map[string]any{"code": "0", "msg": "ok", "data": res}, nil
+		}
+		return map[string]any{"code": "-1", "msg": "wkzy 完课失败", "data": res}, nil
+	}
 	referer := "https://mcwk.mycourse.cn/"
 	courseType := "weiban"
 	token := ""
@@ -735,12 +766,16 @@ func (c *Client) finishCourse(courseItem, task map[string]any, query url.Values,
 		if err != nil {
 			return nil, err
 		}
-		if !jsonx.CodeOK(checkRes, true) {
+		if !jsonx.CodeOK(checkRes, true) && hasValue(checkRes["code"]) {
+			c.log.Errorf("课程验证码校验失败：%s", dump(checkRes))
+			return checkRes, nil
+		}
+		token = jsonx.String(getOr(checkRes, "data", ""))
+		if token == "" {
 			c.log.Errorf("课程验证码校验失败：%s", dump(checkRes))
 			return checkRes, nil
 		}
 		c.log.Success("课程验证码校验通过")
-		token = jsonx.String(getOr(checkRes, "data", ""))
 		courseType = "weiban"
 	}
 	return c.api.FinishByToken(valueString(courseItem["userCourseId"]), token, courseType, uniqueNo, referer)
@@ -879,17 +914,72 @@ func firstDiffers(q url.Values, key, want string) bool {
 	return v != want
 }
 
-var (
-	courseHTMLRe = regexp.MustCompile(`/course/(?:[^/]+/)*([^/]+)\.html$`)
-	courseDirRe  = regexp.MustCompile(`/course/([^/]+)/`)
+const (
+	courseKindUnknown  = ""
+	courseKindMcwk     = "mcwk"
+	courseKindWkzy     = "wkzy"
+	courseKindVideo    = "video"
+	courseKindExternal = "external"
 )
 
-func courseCodeFrom(path string) string {
-	if m := courseHTMLRe.FindStringSubmatch(path); m != nil {
-		return m[1]
+var (
+	wkzyCoursePathRe = regexp.MustCompile(`^/9080/[0-9A-Fa-f]{32}/[^/]+\.html$`)
+	hex32Re          = regexp.MustCompile(`^[0-9A-Fa-f]{32}$`)
+)
+
+func isMycourseHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "mycourse.cn" || strings.HasSuffix(h, ".mycourse.cn")
+}
+
+func courseURLKind(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return courseKindUnknown
 	}
-	if m := courseDirRe.FindStringSubmatch(path); m != nil {
-		return m[1]
+	if !isMycourseHost(u.Hostname()) {
+		return courseKindExternal
+	}
+	p := u.EscapedPath()
+	switch {
+	case wkzyCoursePathRe.MatchString(p):
+		return courseKindWkzy
+	case p == "/video/videoPlayer.html":
+		return courseKindVideo
+	case strings.HasPrefix(p, "/course/") && (strings.HasSuffix(p, ".html") || strings.HasSuffix(p, "/")):
+		return courseKindMcwk
+	default:
+		return courseKindUnknown
+	}
+}
+
+func courseCodeFrom(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	if u.Path == "/video/videoPlayer.html" {
+		if v := queryFold(raw, "videoURL"); v != "" {
+			if stem := videoStem(v); stem != "" {
+				return stem
+			}
+		}
+		return "videoPlayer"
+	}
+	segments := strings.Split(strings.Trim(strings.TrimSuffix(u.Path, "/"), "/"), "/")
+	if len(segments) == 3 && segments[0] == "9080" && hex32Re.MatchString(segments[1]) && strings.HasSuffix(segments[2], ".html") {
+		return strings.TrimSuffix(segments[2], ".html")
+	}
+	if len(segments) >= 2 && segments[0] == "course" {
+		last := segments[len(segments)-1]
+		if strings.HasSuffix(last, ".html") {
+			stem := strings.TrimSuffix(last, ".html")
+			if strings.EqualFold(stem, "index") && len(segments) >= 3 {
+				return segments[len(segments)-2]
+			}
+			return stem
+		}
+		return last
 	}
 	return ""
 }

@@ -100,6 +100,9 @@ func MergeAI(ai map[string]any, cli CLI) map[string]any {
 	apply("model", "WB_AI_MODEL", cli.AIModel != nil, deref(cli.AIModel), false)
 	apply("timeout", "WB_AI_TIMEOUT", cli.AITimeout != nil, derefInt(cli.AITimeout), false)
 	apply("max_retries", "WB_AI_MAX_RETRIES", cli.AIMaxRetries != nil, derefInt(cli.AIMaxRetries), false)
+	if v, ok := merged["enable"]; ok {
+		merged["enable"] = AsBool(v)
+	}
 	return merged
 }
 

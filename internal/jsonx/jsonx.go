@@ -1,6 +1,7 @@
 package jsonx
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -104,39 +105,44 @@ func Bool(v any) bool {
 	}
 }
 
-// CodeOK 对齐官方 checkCode。code 缺失或 JSON null 按 0。空对象视为失败。
+// CodeOK 对齐官方 checkCode。要求 code 存在且为精确整数 0、1（allow200 时额外允许 200）。
 func CodeOK(data map[string]any, allow200 bool) bool {
 	if len(data) == 0 {
 		return false
 	}
 	code, ok := data["code"]
-	num := 0
-	if ok && code != nil {
-		switch t := code.(type) {
-		case float64:
-			num = int(t)
-		case int:
-			num = t
-		case int64:
-			num = int(t)
-		case string:
-			n, err := strconv.Atoi(strings.TrimSpace(t))
-			if err != nil {
-				f, ferr := strconv.ParseFloat(strings.TrimSpace(t), 64)
-				if ferr != nil {
-					return false
-				}
-				num = int(f)
-			} else {
-				num = n
-			}
-		case bool:
-			if t {
-				num = 1
-			}
-		default:
+	if !ok || code == nil {
+		return false
+	}
+	var num int64
+	switch t := code.(type) {
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || t != math.Trunc(t) {
 			return false
 		}
+		num = int64(t)
+	case int:
+		num = int64(t)
+	case int64:
+		num = t
+	case string:
+		text := strings.TrimSpace(t)
+		n, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			f, ferr := strconv.ParseFloat(text, 64)
+			if ferr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+				return false
+			}
+			num = int64(f)
+		} else {
+			num = n
+		}
+	case bool:
+		if t {
+			num = 1
+		}
+	default:
+		return false
 	}
 	if allow200 {
 		return num == 0 || num == 1 || num == 200

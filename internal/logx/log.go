@@ -155,20 +155,26 @@ func isTTY() bool {
 }
 
 func cleanOld(dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, "weban-") || !strings.HasSuffix(name, ".log") {
-			continue
+	_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			if entry != nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
-		info, err := e.Info()
+		if entry.IsDir() {
+			return nil
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "weban-") || !strings.HasSuffix(name, ".log") {
+			return nil
+		}
+		info, err := entry.Info()
 		if err != nil || info.ModTime().After(cutoff) {
-			continue
+			return nil
 		}
-		_ = os.Remove(filepath.Join(dir, name))
-	}
+		_ = os.Remove(path)
+		return nil
+	})
 }

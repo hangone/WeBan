@@ -958,10 +958,20 @@ func CompletionTiming(script string, hasQuestions *bool) (finishFirst bool, dela
 			return false, 0, false
 		}
 	}
-	if len(timings) != 1 {
+	if len(timings) == 0 {
 		return false, 0, false
 	}
-	return timings[0].first, timings[0].delay, true
+	first := timings[0].first
+	delay := timings[0].delay
+	for _, t := range timings[1:] {
+		if t.first != first {
+			return false, 0, false
+		}
+		if t.delay > delay {
+			delay = t.delay
+		}
+	}
+	return first, delay, true
 }
 
 func parseMilli(s string) float64 {

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -126,23 +127,27 @@ func platformCandidates() []string {
 		pf64 := os.Getenv("PROGRAMW6432")
 		pf := os.Getenv("PROGRAMFILES")
 		pf86 := os.Getenv("PROGRAMFILES(X86)")
-		bases := uniqueNonEmpty(local, pf64, pf, pf86)
-		chrome := []string{"Chrome", "Chrome Beta", "Chrome Dev", "Chrome SxS"}
-		chromium := []string{"Chromium"}
-		edge := []string{"Microsoft/Edge", "Microsoft/Edge Beta", "Microsoft/Edge Dev", "Microsoft/Edge SxS"}
-		var out []string
-		for _, base := range bases {
-			for _, name := range append(append([]string{}, chrome...), chromium...) {
-				out = append(out, filepath.Join(base, name, "Application", "chrome.exe"))
-			}
-			for _, name := range edge {
-				out = append(out, filepath.Join(base, filepath.FromSlash(name), "Application", "msedge.exe"))
-			}
-		}
-		return out
+		return windowsBrowserCandidates(local, pf64, pf, pf86)
 	default:
 		return nil
 	}
+}
+
+func windowsBrowserCandidates(local, pf64, pf, pf86 string) []string {
+	bases := uniqueNonEmpty(local, pf64, pf, pf86)
+	chrome := []string{"Google/Chrome", "Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome SxS"}
+	chromium := []string{"Chromium"}
+	edge := []string{"Microsoft/Edge", "Microsoft/Edge Beta", "Microsoft/Edge Dev", "Microsoft/Edge SxS"}
+	var out []string
+	for _, base := range bases {
+		for _, name := range append(append([]string{}, chrome...), chromium...) {
+			out = append(out, filepath.Join(base, filepath.FromSlash(name), "Application", "chrome.exe"))
+		}
+		for _, name := range edge {
+			out = append(out, filepath.Join(base, filepath.FromSlash(name), "Application", "msedge.exe"))
+		}
+	}
+	return out
 }
 
 func uniqueNonEmpty(items ...string) []string {
@@ -226,10 +231,13 @@ func browserStartTimeout() time.Duration {
 }
 
 type tailBuf struct {
+	mu    sync.Mutex
 	lines []string
 }
 
 func (t *tailBuf) add(s string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.lines = append(t.lines, s)
 	if len(t.lines) > 40 {
 		t.lines = t.lines[len(t.lines)-40:]
@@ -237,6 +245,8 @@ func (t *tailBuf) add(s string) {
 }
 
 func (t *tailBuf) tail() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if len(t.lines) == 0 {
 		return ""
 	}
